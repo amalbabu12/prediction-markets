@@ -134,6 +134,10 @@ def run(labeler: str, db_path: str, batch_size: int, max_requests: int,
         except DailyBudgetExhausted as exc:
             log.warning("daily budget exhausted for %s: %s", model, exc)
             break
+        except (RuntimeError, requests.RequestException) as exc:
+            # Keep what was labelled so far; the run is resumable.
+            log.warning("stopping %s after request %d: %s", labeler, n_req + 1, exc)
+            break
         labels = parse_labels(kind, raw, {p["id"] for p in local})
         # rationale records whether the model saw resolution rules for the pair
         rows = [(batch[i - 1]["id"], labeler, rel, conf,

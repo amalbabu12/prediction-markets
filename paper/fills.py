@@ -44,3 +44,47 @@ def best_fill(ladder: list[Fill], min_edge: float = MIN_NET_EDGE) -> Optional[Fi
     """Most total profit among sizes that still clear ``min_edge`` per contract."""
     ok = [f for f in ladder if f.net_edge >= min_edge]
     return max(ok, key=lambda f: f.profit) if ok else None
+
+
+@dataclass(frozen=True)
+class SetFill:
+    """Fill for a multi-leg same-venue set (NO-set or ladder)."""
+    contracts: int
+    prices: tuple[float, ...]     # VWAP per leg
+    fees: float                   # per set
+    cost_per_set: float           # sum(prices) + fees
+    min_payout: float             # guaranteed per set
+    net_edge: float               # min_payout - cost_per_set
+
+    @property
+    def cost(self) -> float:
+        return self.contracts * self.cost_per_set
+
+    @property
+    def profit(self) -> float:
+        return self.contracts * self.net_edge
+
+    @property
+    def return_on_capital(self) -> float:
+        return self.net_edge / self.cost_per_set if self.cost_per_set else 0.0
+
+
+def set_ladder(asks: list[Levels], fee_fns: list[Callable[[float, int], float]],
+               min_payout: float) -> list[SetFill]:
+    """Net edge per set at each size every leg's book can fully fill."""
+    out = []
+    for n in SIZES:
+        prices = [vwap(a, n) for a in asks]
+        if any(p is None for p in prices):
+            break
+        fees = sum(f(p, n) for f, p in zip(fee_fns, prices, strict=True))
+        cost = sum(prices) + fees
+        out.append(SetFill(n, tuple(round(p, 4) for p in prices), round(fees, 5), round(cost, 5),
+                           min_payout, round(min_payout - cost, 5)))
+    return out
+
+
+def best_set_fill(ladder: list[SetFill], min_edge: float = MIN_NET_EDGE,
+                  min_roc: float = 0.005) -> Optional[SetFill]:
+    ok = [f for f in ladder if f.net_edge >= min_edge and f.return_on_capital >= min_roc]
+    return max(ok, key=lambda f: f.profit) if ok else None

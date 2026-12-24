@@ -45,6 +45,28 @@ CREATE TABLE IF NOT EXISTS paper_trades (
     settled_at  TEXT,
     UNIQUE (id_a, id_b)             -- one position per pair
 );
+-- Same-venue sets (NO-sets on mutually exclusive events, Kalshi strike ladders)
+CREATE TABLE IF NOT EXISTS intra_scans (
+    id INTEGER PRIMARY KEY, ts TEXT NOT NULL, venue TEXT, kind TEXT,
+    evaluated INTEGER, positive INTEGER, near INTEGER, best_edge REAL
+);
+CREATE TABLE IF NOT EXISTS intra_trades (
+    id          INTEGER PRIMARY KEY,
+    opened_at   TEXT NOT NULL,
+    opp_key     TEXT NOT NULL UNIQUE,   -- kind:venue:event:legs (one position each)
+    kind        TEXT NOT NULL, venue TEXT NOT NULL,
+    event_id    TEXT, title TEXT,
+    legs        TEXT NOT NULL,          -- JSON [{market_id, side, token, token_yes, label, price}]
+    contracts   INTEGER NOT NULL,
+    cost_per_set REAL NOT NULL, min_payout REAL NOT NULL, net_edge REAL NOT NULL,
+    cost        REAL NOT NULL,
+    status      TEXT NOT NULL DEFAULT 'open',   -- open | settled | void
+    payout      REAL, pnl REAL, settled_at TEXT
+);
+CREATE TABLE IF NOT EXISTS intra_checks (   -- every depth check, filled or not
+    id INTEGER PRIMARY KEY, ts TEXT NOT NULL, opp_key TEXT NOT NULL,
+    quote_edge REAL, ladder TEXT, filled INTEGER NOT NULL, reason TEXT
+);
 """
 
 

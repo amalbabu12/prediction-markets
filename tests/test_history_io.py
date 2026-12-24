@@ -130,3 +130,8 @@ class TestPolyFees:
         hdb.execute("INSERT INTO resolutions (platform, market_id, result, fee_rate_bps) VALUES ('polymarket','C1','yes',100)")
         rates = poly_fee_rates(str(tmp_path / "missing.db"), ["C1", "C2"], hdb, unknown_bps=500)
         assert rates == {"C1": 100.0, "C2": 500.0}
+
+
+def test_labeler_stops_cleanly_on_persistent_errors(hdb, tmp_path):
+    with patch("history.labeler.call_groq", side_effect=RuntimeError("groq call failed after retries")):
+        assert lb.run("v2:m", str(tmp_path / "h.db"), 2, 10, None) == 0
