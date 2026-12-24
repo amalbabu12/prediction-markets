@@ -115,11 +115,14 @@ class TestPromotion:
         for i, close in enumerate([future, future, future, past], start=1):
             c.execute("""INSERT INTO pairs (id, kalshi_ticker, kalshi_q, kalshi_close, poly_cid, poly_q)
                          VALUES (?,?,?,?,?,?)""", (i, f"K{i}", "q", close, f"C{i}", "q"))
-        c.executemany("INSERT INTO labels VALUES (?,?,?,?,NULL)", [
-            (1, "a", "same", 0.9), (1, "b", "same", 0.85),      # agree
-            (2, "a", "same", 0.9), (2, "b", "mutex", 0.9),      # disagree
-            (3, "a", "same", 0.5),                              # low confidence
-            (4, "a", "same", 0.9),                              # already closed
+        c.execute("INSERT INTO pairs (id, kalshi_ticker, kalshi_q, kalshi_close, poly_cid, poly_q) "
+                  "VALUES (5,'K5','q',?,'C5','q')", (future,))
+        c.executemany("INSERT INTO labels VALUES (?,?,?,?,?)", [
+            (1, "a", "same", 0.9, "with-rules"), (1, "b", "same", 0.85, "with-rules"),  # agree
+            (2, "a", "same", 0.9, "with-rules"), (2, "b", "mutex", 0.9, "with-rules"),  # disagree
+            (3, "a", "same", 0.5, "with-rules"),                                        # low conf
+            (4, "a", "same", 0.9, "with-rules"),                                        # closed
+            (5, "a", "same", 0.9, None),                                                # no rules seen
         ])
         assert [r[0] for r in agreed_pairs(c, 0.8)] == ["K1"]
 

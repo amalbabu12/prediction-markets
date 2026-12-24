@@ -188,11 +188,14 @@ def agreed_pairs(conn, min_conf: float) -> list[tuple]:
     """Pairs where all labelers agree on a non-unrelated relation."""
     rows = conn.execute("""
         SELECT p.kalshi_ticker, p.kalshi_q, p.poly_cid, p.poly_q, p.poly_token_yes, p.poly_token_no,
-               MIN(l.relation), MAX(l.relation), MIN(l.confidence), COUNT(*)
+               MIN(l.relation), MAX(l.relation), MIN(l.confidence), COUNT(*),
+               MIN(COALESCE(l.rationale, '') = 'with-rules')
         FROM pairs p JOIN labels l ON l.pair_id = p.id
         WHERE datetime(replace(substr(p.kalshi_close,1,19),'T',' ')) > datetime('now')
         GROUP BY p.id""").fetchall()
-    return [r for r in rows if r[6] == r[7] and r[6] != "unrelated" and (r[8] or 0) >= min_conf]
+    # Every label must have been made with both resolution rules in view.
+    return [r[:10] for r in rows
+            if r[6] == r[7] and r[6] != "unrelated" and (r[8] or 0) >= min_conf and r[10]]
 
 
 def promote(db_path: str, markets_db: str, min_conf: float) -> int:
