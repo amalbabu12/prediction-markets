@@ -184,8 +184,12 @@ def drop_rule_blind_labels(conn) -> int:
     return n
 
 
-def agreed_pairs(conn, min_conf: float) -> list[tuple]:
-    """Pairs where all labelers agree on a non-unrelated relation."""
+MIN_LABELERS = 2   # qwen alone mislabelled implication direction on snow markets
+
+
+def agreed_pairs(conn, min_conf: float, min_labelers: int = MIN_LABELERS) -> list[tuple]:
+    """Pairs where at least ``min_labelers`` labelers all agree on a
+    non-unrelated relation, every one of them having seen the rules."""
     rows = conn.execute("""
         SELECT p.kalshi_ticker, p.kalshi_q, p.poly_cid, p.poly_q, p.poly_token_yes, p.poly_token_no,
                MIN(l.relation), MAX(l.relation), MIN(l.confidence), COUNT(*),
@@ -195,22 +199,24 @@ def agreed_pairs(conn, min_conf: float) -> list[tuple]:
         GROUP BY p.id""").fetchall()
     # Every label must have been made with both resolution rules in view.
     return [r[:10] for r in rows
-            if r[6] == r[7] and r[6] != "unrelated" and (r[8] or 0) >= min_conf and r[10]]
+            if r[6] == r[7] and r[6] != "unrelated" and (r[8] or 0) >= min_conf and r[10]
+            and r[9] >= min_labelers]
 
 
-def promote(db_path: str, markets_db: str, min_conf: float) -> int:
+def promote(db_path: str, markets_db: str, min_conf: float,
+            min_labelers: int = MIN_LABELERS) -> int:
     from detect_arbitrage import _upsert_watched_pair
     conn = connect(db_path)
     sf = init_db(markets_db)
     n = 0
-    for ticker, kq, cid, pq, tyes, tno, rel, _, conf, n_lab in agreed_pairs(conn, min_conf):
+    for ticker, kq, cid, pq, tyes, tno, rel, _, conf, n_lab in agreed_pairs(conn, min_conf, min_labelers):
         row_a = {"id": ticker, "platform": "kalshi", "question": kq}
         row_b = {"id": cid, "platform": "polymarket", "question": pq,
                  "token_id_yes": tyes, "token_id_no": tno}
         _upsert_watched_pair(sf, row_a, row_b, Relation(rel), conf, "paper",
                              f"agreed by {n_lab} labeler(s)")
         n += 1
-    keep = {(r[0], r[2]) for r in agreed_pairs(conn, min_conf)}
+    keep = {(r[0], r[2]) for r in agreed_pairs(conn, min_conf, min_labelers)}
     demoted = demote(sf, keep)
     log.info("watched pairs promoted: %d, demoted: %d", n, demoted)
     return n
@@ -241,6 +247,7 @@ def main() -> None:
     ap.add_argument("--fill-rules", action="store_true",
                     help="fetch rules for older pairs and redo their related-labels")
     ap.add_argument("--batch-size", type=int, default=15)
+    ap.add_argument("--min-labelers", type=int, default=MIN_LABELERS)
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     if not (args.label_only or args.promote_only or args.fill_rules):
@@ -254,7 +261,7 @@ def main() -> None:
     if not args.promote_only:
         # Pairs with rules first: they are the ones worth a label.
         labeler.run(args.labeler, args.db, args.batch_size, args.max_requests, None)
-    promote(args.db, args.markets_db, args.min_confidence)
+    promote(args.db, args.markets_db, args.min_confidence, args.min_labelers)
 
 
 if __name__ == "__main__":

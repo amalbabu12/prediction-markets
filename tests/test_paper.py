@@ -124,7 +124,10 @@ class TestPromotion:
             (4, "a", "same", 0.9, "with-rules"),                                        # closed
             (5, "a", "same", 0.9, None),                                                # no rules seen
         ])
-        assert [r[0] for r in agreed_pairs(c, 0.8)] == ["K1"]
+        assert [r[0] for r in agreed_pairs(c, 0.8, min_labelers=1)] == ["K1"]
+        assert [r[0] for r in agreed_pairs(c, 0.8)] == ["K1"]          # K1 has two labelers
+        c.execute("DELETE FROM labels WHERE pair_id=1 AND labeler='b'")
+        assert agreed_pairs(c, 0.8) == []                              # one model is not enough
 
     def test_watcher_calls_alert_hook(self):
         from detect_arbitrage import ArbitrageWatcher
