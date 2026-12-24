@@ -1,0 +1,19 @@
+[Unit]
+Description=PredictionMarkets cross-venue paper trader (Kalshi <-> Polymarket, real book depth)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=markets
+WorkingDirectory=/opt/predictionmarkets
+EnvironmentFile=/etc/predictionmarkets/env
+# Watches pairs promoted by predm-discover; re-reads watched_pairs every 2 min.
+ExecStart=/opt/predictionmarkets/.venv/bin/python -m paper.trader \
+    --db ${DB_PATH} --paper-db ${PAPER_DB}
+Restart=always
+RestartSec=60
+
+[Install]
+WantedBy=multi-user.target

@@ -1,5 +1,27 @@
 # EC2 deployment
 
+## Paper-trading mode (default, `MODE=paper`)
+
+Runs only what the paper-trading test needs, on a **t3.medium** (~$0.042/hr,
+about $30/month) with a 4 GB swap file:
+
+| Unit | What |
+|---|---|
+| `predm-discover.timer` -> `.service` | at boot and 05:23 / 17:23 UTC: find open Kalshi<->Polymarket pairs, label them with resolution rules (qwen, then gpt-oss-120b as second opinion), promote pairs both agree on |
+| `predm-paper-trader` | live watcher; alerts re-priced against full order books, paper positions held to settlement |
+| `predm-intra-trader` | same-venue NO-sets / Kalshi strike ladders, scanned every 10 min |
+
+Data: `/data/markets.db` (watched pairs only), `/data/live.db`, `/data/paper.db`.
+Check progress with `sudo -u markets /opt/predictionmarkets/.venv/bin/python -m paper.status`
+from `/opt/predictionmarkets` (set `PAPER_DB` paths via the env file or pass `--paper-db`).
+
+The repo is private: store a read-only fine-grained GitHub token (Contents: read
+on this repo only) as `/predictionmarkets/GITHUB_TOKEN` (SecureString). It is
+used for the clone only.
+
+Set `MODE=full` at the top of `user-data.sh` for the original collectors +
+detector layout below.
+
 Runs the collectors, the `close_checker`, and the streaming arbitrage detector as
 four systemd units on a single Amazon Linux 2023 instance.
 
@@ -46,6 +68,7 @@ Put these in SSM Parameter Store as **SecureString** under `/predictionmarkets`:
 | `/predictionmarkets/KALSHI_API_KEY_ID` | Kalshi API key id |
 | `/predictionmarkets/KALSHI_PRIVATE_KEY` | full contents of `kalshi_private.pem` |
 | `/predictionmarkets/GROQ_API_KEY` | Groq key for the LLM pair classifier |
+| `/predictionmarkets/GITHUB_TOKEN` | read-only token to clone the private repo |
 
 `user-data.sh` pulls them into `/etc/predictionmarkets/env` (mode 0640,
 `root:markets`) and writes the PEM to `/etc/predictionmarkets/kalshi_private.pem`

@@ -699,6 +699,7 @@ class ArbitrageWatcher:
             ]
         if self._pair_filter is not None:
             db_pairs = [p for p in db_pairs if self._pair_filter(p)]
+        self._drop_removed({(p["id_a"], p["id_b"]) for p in db_pairs})
 
         new_kalshi: list[str] = []
         new_poly_tokens: list[str] = []
@@ -743,6 +744,20 @@ class ArbitrageWatcher:
             self._poly_ws.subscribe(new_poly_tokens, token_to_market)
             print(f"[{_ts()}] WATCH   subscribed {len(new_poly_tokens)} Polymarket tokens "
                   f"(total {len(self._subscribed_poly)})", flush=True)
+
+    def _drop_removed(self, live_keys: set) -> None:
+        """Stop evaluating pairs deleted from watched_pairs (e.g. demoted after
+        relabelling). WS subscriptions are left alone; unused quotes are harmless."""
+        with self._pairs_lock:
+            gone = [k for k in self._pairs if k not in live_keys]
+            for key in gone:
+                del self._pairs[key]
+                for mid in key:
+                    keys = self._market_to_pairs.get(mid, [])
+                    if key in keys:
+                        keys.remove(key)
+        if gone:
+            print(f"[{_ts()}] WATCH   dropped {len(gone)} pairs no longer watched", flush=True)
 
     # ── Main loop ─────────────────────────────────────────────────────────────
 

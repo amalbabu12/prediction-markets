@@ -14,6 +14,9 @@ set -euxo pipefail
 REPO_URL="${REPO_URL:-https://github.com/amalbabu12/PredictionMarkets.git}"
 BRANCH="${BRANCH:-master}"
 SSM_PREFIX="${SSM_PREFIX:-/predictionmarkets}"
+# paper: discovery + the two paper traders only (t3.medium is enough)
+# full : collectors, close_checker and the streaming detector (t3.large)
+MODE="${MODE:-paper}"
 APP_DIR=/opt/predictionmarkets
 DATA_DIR=/data
 ETC_DIR=/etc/predictionmarkets
@@ -23,15 +26,33 @@ dnf -y install git python3.11 python3.11-pip python3.11-devel gcc gcc-c++ sqlite
 
 id -u markets &>/dev/null || useradd --system --home-dir "$APP_DIR" --shell /sbin/nologin markets
 
-# ── Code ──────────────────────────────────────────────────────────────────────
-if [ -d "$APP_DIR/.git" ]; then
-  git -C "$APP_DIR" fetch --all && git -C "$APP_DIR" checkout "$BRANCH" && git -C "$APP_DIR" pull
-else
-  git clone --branch "$BRANCH" "$REPO_URL" "$APP_DIR"
+# ── Swap (discovery embeds ~50k markets with torch; avoids OOM on 4 GB) ───────
+if [ ! -f /swapfile ]; then
+  dd if=/dev/zero of=/swapfile bs=1M count=4096 && chmod 600 /swapfile
+  mkswap /swapfile && swapon /swapfile && echo '/swapfile swap swap defaults 0 0' >> /etc/fstab
 fi
+
+# ── Code ──────────────────────────────────────────────────────────────────────
+# Private repo: a read-only token in SSM ($SSM_PREFIX/GITHUB_TOKEN) is used for
+# the clone only; the remote is reset to the plain URL afterwards.
+GH_TOKEN=$(aws ssm get-parameter --name "$SSM_PREFIX/GITHUB_TOKEN" --with-decryption \
+           --query Parameter.Value --output text 2>/dev/null || true)
+set +x
+CLONE_URL="$REPO_URL"
+[ -n "$GH_TOKEN" ] && CLONE_URL="${REPO_URL/https:\/\//https://x-access-token:${GH_TOKEN}@}"
+if [ -d "$APP_DIR/.git" ]; then
+  git -C "$APP_DIR" pull "$CLONE_URL" "$BRANCH"
+else
+  git clone --branch "$BRANCH" "$CLONE_URL" "$APP_DIR"
+  git -C "$APP_DIR" remote set-url origin "$REPO_URL"
+fi
+unset GH_TOKEN CLONE_URL
+set -x
 
 python3.11 -m venv "$APP_DIR/.venv"
 "$APP_DIR/.venv/bin/pip" install --upgrade pip
+# CPU-only torch first, so sentence-transformers doesn't pull multi-GB CUDA wheels.
+"$APP_DIR/.venv/bin/pip" install torch --index-url https://download.pytorch.org/whl/cpu
 "$APP_DIR/.venv/bin/pip" install -r "$APP_DIR/requirements.txt"
 
 # ── Data + model cache ────────────────────────────────────────────────────────
@@ -62,6 +83,8 @@ KALSHI_RATE_LIMIT=10
 POLYMARKET_RATE_LIMIT=30
 EMBEDDER_DEVICE=cpu
 HF_HOME=$DATA_DIR/hf-cache
+PAPER_DB=$DATA_DIR/paper.db
+LIVE_DB=$DATA_DIR/live.db
 PYTHONUNBUFFERED=1
 ENVEOF
 }
@@ -81,6 +104,8 @@ KALSHI_RATE_LIMIT=10
 POLYMARKET_RATE_LIMIT=30
 EMBEDDER_DEVICE=cpu
 HF_HOME=$DATA_DIR/hf-cache
+PAPER_DB=$DATA_DIR/paper.db
+LIVE_DB=$DATA_DIR/live.db
 PYTHONUNBUFFERED=1
 ENVEOF
 fi
@@ -88,10 +113,13 @@ chmod 0640 "$ETC_DIR/env"
 chown root:markets "$ETC_DIR/env"
 
 # ── Services ──────────────────────────────────────────────────────────────────
-install -m 0644 "$APP_DIR"/deploy/systemd/*.service /etc/systemd/system/
+install -m 0644 "$APP_DIR"/deploy/systemd/*.service "$APP_DIR"/deploy/systemd/*.timer /etc/systemd/system/
 systemctl daemon-reload
 
-if [ "$SECRETS_OK" -eq 1 ]; then
+if [ "$SECRETS_OK" -eq 1 ] && [ "$MODE" = "paper" ]; then
+  systemctl enable --now predm-discover.timer
+  systemctl enable --now predm-paper-trader.service predm-intra-trader.service
+elif [ "$SECRETS_OK" -eq 1 ]; then
   systemctl enable --now predm-snapshot.service
   systemctl enable --now predm-collector.service predm-close-checker.service predm-detector.service
 else

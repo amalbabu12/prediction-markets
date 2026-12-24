@@ -1,0 +1,18 @@
+[Unit]
+Description=PredictionMarkets live pair discovery + rule-aware labelling + promotion
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=markets
+WorkingDirectory=/opt/predictionmarkets
+EnvironmentFile=/etc/predictionmarkets/env
+# 1) find open pairs, label with qwen (first opinion), promote
+# 2) second opinion from gpt-oss-120b, promote again (pairs need both to agree)
+# Labelling stops cleanly when Groq's daily budget runs out; the next run resumes.
+ExecStart=/opt/predictionmarkets/.venv/bin/python -m paper.discover \
+    --db ${LIVE_DB} --markets-db ${DB_PATH} --days 30 --max-requests 60
+ExecStart=/opt/predictionmarkets/.venv/bin/python -m paper.discover --label-only \
+    --db ${LIVE_DB} --markets-db ${DB_PATH} --labeler v2:openai/gpt-oss-120b --max-requests 60
+TimeoutStartSec=4h

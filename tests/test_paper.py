@@ -208,3 +208,13 @@ def test_huge_edge_logged_not_traded(trader):
     fk.assert_not_called()
     assert store.open_trades(trader._conn) == []
     assert trader._conn.execute("SELECT COUNT(*), MIN(reason) FROM alerts").fetchone() == (1, "edge too large to trust")
+
+
+def test_watcher_drops_pairs_removed_from_db():
+    from detect_arbitrage import ArbitrageWatcher
+    with patch("detect_arbitrage.KalshiWSClient"), patch("detect_arbitrage.PolymarketWSClient"):
+        w = ArbitrageWatcher(sf=MagicMock(), kalshi_client=MagicMock(), spread_threshold=0.02)
+    w._pairs = {("K1", "C1"): {}, ("K2", "C2"): {}}
+    w._market_to_pairs = {"K1": [("K1", "C1")], "C1": [("K1", "C1")], "K2": [("K2", "C2")], "C2": [("K2", "C2")]}
+    w._drop_removed({("K1", "C1")})
+    assert list(w._pairs) == [("K1", "C1")] and w._market_to_pairs["K2"] == []

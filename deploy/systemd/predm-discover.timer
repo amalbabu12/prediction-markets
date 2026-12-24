@@ -1,0 +1,10 @@
+[Unit]
+Description=Run predm-discover at boot and twice a day
+
+[Timer]
+OnBootSec=2min
+OnCalendar=*-*-* 05,17:23:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
