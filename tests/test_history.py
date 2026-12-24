@@ -70,6 +70,9 @@ def hdb(tmp_path):
     # Polymarket mid 0.60 in 4h buckets -> no ask 0.41 with 2c spread
     conn.executemany("INSERT INTO poly_bars VALUES ('T',?,0.60,14400)",
                      [(base + i * 14400, ) for i in range(0, 8)])
+    # Same price from executed trades, hourly, $200 traded per hour
+    conn.executemany("INSERT INTO poly_trade_bars VALUES ('T',?,0.60,0.60,200,3)",
+                     [(base + h * 3600, ) for h in range(0, 30)])
     conn.commit()
     return conn
 
@@ -160,3 +163,68 @@ class TestReviewFixes:
         r = bt.run_config(hdb, bt.v2_config("v2:m"), {})
         assert r["return_on_capital"] == pytest.approx(r["total_pnl_per_contract"] / r["trade_list"][0]["cost"], rel=1e-3)
         assert r["counts"]["void_or_unknown"] == 0
+
+
+class TestEnsemble:
+    def test_agreement_only(self, hdb):
+        hdb.execute("""INSERT INTO pairs (id, kalshi_ticker, kalshi_q, poly_cid, poly_q) VALUES
+                       (2,'K2','q','C2','q'), (3,'K3','q','C3','q'), (4,'K4','q','C4','q')""")
+        hdb.executemany("INSERT INTO labels VALUES (?,?,?,?,NULL)", [
+            (1, "v2:a", "same", 0.9), (1, "v2:b", "same", 0.8),       # agree
+            (2, "v2:a", "same", 0.9), (2, "v2:b", "mutex", 0.9),      # disagree
+            (3, "v2:a", "unrelated", 0.9),                            # primary says no
+            (4, "v2:a", "mutex", 0.9),                                # secondary missing
+        ])
+        hdb.commit()
+        name = bt.materialize_ensemble(hdb, "v2:a", "v2:b")
+        got = dict(hdb.execute("SELECT pair_id, relation FROM labels WHERE labeler=?", (name,)).fetchall())
+        assert got == {1: "same", 2: "unrelated", 3: "unrelated"}
+        conf = hdb.execute("SELECT confidence FROM labels WHERE labeler=? AND pair_id=1", (name,)).fetchone()[0]
+        assert conf == 0.8
+
+
+class TestTradeSource:
+    def test_trade_bars_usable_after_hour_closes(self, hdb):
+        bars = bt.poly_series(hdb, "T", "trades")
+        assert bars[0] == (1775000000 + 3600, 0.60)
+
+    def test_volume_floor_excludes_thin_hours(self, hdb):
+        assert bt.poly_series(hdb, "T", "trades", min_volume_usd=500) == []
+        cfg = bt.Config("v", "v2:m", ("same",), 0.02, True, min_poly_volume_usd=500)
+        assert bt.run_config(hdb, cfg, {})["trades"] == 0
+
+    def test_stale_trade_bar_rejected(self, hdb):
+        hdb.execute("DELETE FROM poly_trade_bars WHERE ts > 1775000000")
+        cfg = bt.Config("v", "v2:m", ("same",), 0.02, True)
+        # only the hour [base, base+1h) traded: entry at base+1h ok, nothing after
+        r = bt.run_config(hdb, cfg, {})
+        assert r["trades"] == 1 and r["trade_list"][0]["ts"] <= 1775000000 + 2 * 3600
+
+
+class TestTradesModule:
+    def test_yes_price_and_hourly_bars(self):
+        from history.trades import hourly_bars, yes_price
+        assert yes_price({"price": "0.96", "token_id": "NO"}, "YES") == pytest.approx(0.04)
+        assert yes_price({"price": "0.30", "token_id": "YES"}, "YES") == 0.30
+        assert yes_price({"price": "1", "token_id": "YES"}, "YES") is None
+        trades = [{"price": 0.30, "token_id": "YES", "timestamp": 7200 + 10, "size": 10},
+                  {"price": 0.60, "token_id": "NO", "timestamp": 7200 + 50, "size": 10},
+                  {"price": 0.50, "token_id": "YES", "timestamp": 3600 + 1, "size": 2}]
+        rows = hourly_bars(trades, "YES")
+        assert rows[0] == ("YES", 3600, 0.5, 0.5, 1.0, 1)
+        tok, hour, last, vwap, vol, n = rows[1]
+        assert (hour, n) == (7200, 2) and last == pytest.approx(0.40) and vwap == pytest.approx(0.35)
+        assert vol == pytest.approx(10 * 0.30 + 10 * 0.40)
+
+    def test_fetch_trades_follows_cursor_and_flags_truncation(self):
+        from unittest.mock import MagicMock
+        from history.trades import fetch_trades
+        page = lambda more, cur: MagicMock(json=MagicMock(return_value={
+            "data": [{"price": 0.5}], "pagination": {"has_more": more, "next_cursor": cur}}))
+        s = MagicMock()
+        s.get.side_effect = [page(True, "c1"), page(False, None)]
+        trades, cut = fetch_trades(s, "C")
+        assert len(trades) == 2 and cut is False
+        assert s.get.call_args_list[1].kwargs["params"]["cursor"] == "c1"
+        s.get.side_effect = [page(True, "c1"), page(True, "c2")]
+        assert fetch_trades(s, "C", max_pages=2)[1] is True

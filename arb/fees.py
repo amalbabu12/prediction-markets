@@ -1,10 +1,10 @@
 """Taker fee models for both platforms.
 
 Kalshi: fee per order = ceil_to_cent(0.07 x contracts x P x (1 - P)).
-Polymarket: most markets charge 0; fee-enabled markets publish
-``fee_rate_bps``. We approximate fee per share as
-``fee_rate_bps / 10_000 x min(P, 1 - P)``, which matches the shape of the
-published schedule (highest at 50c, zero at the edges).
+Polymarket (docs.polymarket.com/trading/fees): taker fee =
+C x rate x P x (1 - P), rounded to 5 dp, on markets with ``feesEnabled``;
+``feeSchedule.rate`` is e.g. 0.05 (sports, politics, finance) or 0.01
+(crypto, culture, economics). We carry it as basis points (rate x 10_000).
 """
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ def polymarket_taker_fee(price: float, fee_rate_bps: float = 0.0,
                          contracts: int = DEFAULT_CONTRACTS) -> float:
     if contracts <= 0 or fee_rate_bps <= 0 or not 0.0 < price < 1.0:
         return 0.0
-    return contracts * (fee_rate_bps / 10_000.0) * min(price, 1.0 - price)
+    return round(contracts * (fee_rate_bps / 10_000.0) * price * (1.0 - price), 5)
 
 
 def fee_per_contract(platform: str, price: float, fee_rate_bps: float = 0.0,

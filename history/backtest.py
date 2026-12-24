@@ -22,7 +22,7 @@ import argparse
 import bisect
 import json
 import logging
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Optional
 
 from arb.fees import fee_per_contract
@@ -47,6 +47,12 @@ class Config:
     poly_spread: float = 0.02
     min_confidence: float = 0.0
     contracts: int = 100
+    # "trades": Polymarket price = last trade in the previous hour (executed
+    # prices). "history": data-api prices-history buckets (kept for
+    # comparison only; thin markets report stale 0.50 placeholders there).
+    poly_source: str = "trades"
+    poly_max_age_s: int = 3600
+    min_poly_volume_usd: float = 0.0   # dollars traded in that hour
 
 
 @dataclass
@@ -104,8 +110,14 @@ def kalshi_series(conn, ticker: str) -> list[tuple]:
                         (ticker,)).fetchall()
 
 
-def poly_series(conn, token: str) -> list[tuple]:
-    """(available_at, price): a bucket is usable only once it has closed."""
+def poly_series(conn, token: str, source: str = "history",
+                min_volume_usd: float = 0.0) -> list[tuple]:
+    """(available_at, price): a bar is usable only once it has closed."""
+    if source == "trades":
+        rows = conn.execute("""SELECT ts, last_price FROM poly_trade_bars
+                               WHERE token_id=? AND volume_usd >= ? ORDER BY ts""",
+                            (token, min_volume_usd)).fetchall()
+        return [(ts + 3600, p) for ts, p in rows]
     rows = conn.execute("SELECT ts, price, bucket_s FROM poly_bars WHERE token_id=? ORDER BY ts",
                         (token,)).fetchall()
     return [(ts + (b or 0), p) for ts, p, b in rows if p is not None]
@@ -142,8 +154,8 @@ def find_entry(k_bars, p_bars, relation: Relation, cfg: Config, cutoff: int,
         if i < 0:
             continue
         mid = p_bars[i][1]
-        # The latest Polymarket bucket must have closed within the last 4h.
-        if not _in_band(yes_ask, mid) or ts - p_times[i] > 4 * 3600:
+        # The latest Polymarket bar must have closed recently enough.
+        if not _in_band(yes_ask, mid) or ts - p_times[i] > cfg.poly_max_age_s:
             continue
         arb = best_arb(kalshi_quote_from_bar(yes_bid, yes_ask), poly_quote(mid, cfg.poly_spread),
                        relation, fee_fn)
@@ -177,7 +189,8 @@ def run_config(conn, cfg: Config, fee_bps: dict[str, float],
             counts["void_or_unknown"] += 1
             continue
         counts["resolved"] += 1
-        k_bars, p_bars = kalshi_series(conn, ticker), poly_series(conn, token)
+        k_bars = kalshi_series(conn, ticker)
+        p_bars = poly_series(conn, token, cfg.poly_source, cfg.min_poly_volume_usd)
         if not k_bars or not p_bars:
             continue
         counts["with_prices"] += 1
@@ -260,17 +273,51 @@ def label_consistency(conn, labeler: str, pair_ids: Optional[set[int]] = None) -
     return {r: {"n": len(v), "consistent": round(sum(v) / len(v), 3)} for r, v in ok.items()}
 
 
-def poly_fee_rates(markets_db: str, cids: list[str]) -> dict[str, float]:
+def poly_fee_rates(markets_db: str, cids: list[str], conn=None,
+                   unknown_bps: float = 0.0) -> dict[str, float]:
+    """Taker fee bps per market: fetched Gamma schedule (history.db) first, then
+    markets.db, then ``unknown_bps``."""
+    out: dict[str, float] = {c: unknown_bps for c in cids}
+    if conn is not None:
+        for cid, bps in conn.execute(
+                "SELECT market_id, fee_rate_bps FROM resolutions WHERE platform='polymarket'"
+                " AND fee_rate_bps IS NOT NULL"):
+            out[cid] = float(bps)
+    known = {c for c, _ in conn.execute(
+        "SELECT market_id, 1 FROM resolutions WHERE platform='polymarket' AND fee_rate_bps IS NOT NULL")} if conn else set()
+    cids = [c for c in cids if c not in known]
     try:
         src = connect_markets_ro(markets_db)
     except Exception:
-        return {}
-    out = {}
+        return out
     for i in range(0, len(cids), 500):
         chunk = cids[i:i + 500]
         q = f"SELECT condition_id, fee_rate_bps FROM polymarket_markets WHERE condition_id IN ({','.join('?' * len(chunk))})"
-        out.update({c: float(f or 0) for c, f in src.execute(q, chunk)})
+        out.update({c: float(f) for c, f in src.execute(q, chunk) if f is not None})
     return out
+
+
+def materialize_ensemble(conn, primary: str, secondary: str) -> str:
+    """Write labels for 'ensemble:<primary>+<secondary>': a pair is related only
+    if both labelers gave the same relation (confidence = the lower one). Pairs
+    the primary called unrelated stay unrelated; pairs the secondary has not
+    seen yet get no ensemble label. Returns the ensemble labeler name."""
+    name = f"ensemble:{primary.split(':', 1)[1]}+{secondary.split(':', 1)[1]}"
+    rows = conn.execute(
+        """SELECT a.pair_id, a.relation, a.confidence, b.relation, b.confidence
+           FROM labels a LEFT JOIN labels b ON b.pair_id = a.pair_id AND b.labeler = ?
+           WHERE a.labeler = ?""", (secondary, primary)).fetchall()
+    out = []
+    for pid, ra, ca, rb, cb in rows:
+        if ra == "unrelated":
+            out.append((pid, name, "unrelated", ca))
+        elif rb is not None:
+            agree = ra == rb
+            out.append((pid, name, ra if agree else "unrelated", min(ca or 0, cb or 0) if agree else 0.0))
+    conn.execute("DELETE FROM labels WHERE labeler = ?", (name,))
+    conn.executemany("INSERT INTO labels (pair_id, labeler, relation, confidence) VALUES (?,?,?,?)", out)
+    conn.commit()
+    return name
 
 
 def common_pair_ids(conn, labelers: list[str]) -> set[int]:
@@ -304,14 +351,24 @@ def main() -> None:
     ap.add_argument("--labeler", action="append", default=None,
                     help="v2 labeler(s) to evaluate; repeatable")
     ap.add_argument("--spreads", default="0.02,0.04")
+    ap.add_argument("--unknown-fee-bps", type=float, default=500.0,
+                    help="Polymarket fee assumed when a market's schedule is unknown (conservative)")
+    ap.add_argument("--ensemble", default=None,
+                    help="'<primary>+<secondary>' labelers; adds an agreement-only labeler")
     ap.add_argument("--out", default="./data/backtest_real.json")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
     conn = connect(args.db)
     cids = [r[0] for r in conn.execute("SELECT DISTINCT poly_cid FROM pairs")]
-    fees = poly_fee_rates(args.markets_db, cids)
+    fees = poly_fee_rates(args.markets_db, cids, conn, args.unknown_fee_bps)
+    log.info("polymarket fee rates known for %d markets",
+             conn.execute("SELECT COUNT(*) FROM resolutions WHERE platform='polymarket'"
+                          " AND fee_rate_bps IS NOT NULL").fetchone()[0])
     v2_labelers = args.labeler or ["v2:openai/gpt-oss-20b", "v2:openai/gpt-oss-120b"]
+    if args.ensemble:
+        primary, secondary = args.ensemble.split("+")
+        v2_labelers = v2_labelers + [materialize_ensemble(conn, primary, secondary)]
     all_labelers = [args.legacy_labeler] + v2_labelers
     common = common_pair_ids(conn, all_labelers)
     log.info("common pair set: %d pairs labelled by all of %s", len(common), all_labelers)
@@ -329,6 +386,20 @@ def main() -> None:
             results["full"].append(r)
             log.info("[full]   %-40s spread=%.2f trades=%3d held=%s pnl/contract=%+.3f roc=%s",
                      lab, spread, r["trades"], r["hold_rate"], r["total_pnl_per_contract"],
+                     r["return_on_capital"])
+    results["data_source"] = []
+    for lab in v2_labelers:
+        base = v2_config(lab, 0.02)
+        for variant in (replace(base, name="v2[price-history 4h]", poly_source="history",
+                                poly_max_age_s=4 * 3600),
+                        replace(base, name="v2[trades]"),
+                        replace(base, name="v2[trades, >=$100/h]", min_poly_volume_usd=100.0),
+                        replace(base, name="v2[trades, >=$100/h, edge>=4c]", min_poly_volume_usd=100.0,
+                                min_edge=0.04)):
+            r = run_config(conn, variant, fees, common)
+            results["data_source"].append(r)
+            log.info("[source] %-40s %-32s trades=%3d held=%s pnl/contract=%+.3f roc=%s",
+                     lab, variant.name, r["trades"], r["hold_rate"], r["total_pnl_per_contract"],
                      r["return_on_capital"])
     for lab in all_labelers:
         results["consistency"][lab] = {"common": label_consistency(conn, lab, common),

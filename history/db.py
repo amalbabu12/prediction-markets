@@ -57,6 +57,17 @@ CREATE TABLE IF NOT EXISTS poly_bars (
     bucket_s INTEGER,
     PRIMARY KEY (token_id, ts)
 );
+-- Hourly bars built from actual Polymarket trades (data-api /v2/trades).
+-- Prices are YES-token prices; a NO trade at p counts as YES at 1 - p.
+CREATE TABLE IF NOT EXISTS poly_trade_bars (
+    token_id   TEXT NOT NULL,     -- the pair's poly_token_yes
+    ts         INTEGER NOT NULL,  -- hour start (unix seconds)
+    last_price REAL NOT NULL,
+    vwap       REAL NOT NULL,
+    volume_usd REAL NOT NULL,
+    n_trades   INTEGER NOT NULL,
+    PRIMARY KEY (token_id, ts)
+);
 CREATE TABLE IF NOT EXISTS fetch_log (
     kind      TEXT NOT NULL,    -- 'kalshi_bars' / 'poly_bars'
     market_id TEXT NOT NULL,

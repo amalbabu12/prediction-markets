@@ -31,6 +31,7 @@ log = logging.getLogger("history.backfill")
 
 POLY_HISTORY_URL = "https://data-api.polymarket.com/v2/prices-history"
 CLOB_MARKET_URL = "https://clob.polymarket.com/markets/{cid}"
+GAMMA_MARKETS_URL = "https://gamma-api.polymarket.com/markets"
 LOOKBACK_DAYS = 30
 POLY_BUCKETS = (3600, 14400, 86400)
 
@@ -151,6 +152,35 @@ def store_poly(conn, fetched: tuple) -> None:
     conn.commit()
 
 
+def fee_bps_from_gamma(market: dict) -> float:
+    """Taker fee rate in bps from a Gamma market (0 when fees are disabled)."""
+    if not market.get("feesEnabled"):
+        return 0.0
+    rate = to_float((market.get("feeSchedule") or {}).get("rate"))
+    return (rate or 0.0) * 10_000
+
+
+def backfill_poly_fees(conn, session: requests.Session, batch: int = 50) -> int:
+    """Fill resolutions.fee_rate_bps for Polymarket markets that lack it."""
+    cids = [r[0] for r in conn.execute(
+        "SELECT market_id FROM resolutions WHERE platform='polymarket' AND fee_rate_bps IS NULL")]
+    n = 0
+    for i in range(0, len(cids), batch):
+        chunk = cids[i:i + batch]
+        params = [("closed", "true"), ("limit", str(batch))] + [("condition_ids", c) for c in chunk]
+        try:
+            r = session.get(GAMMA_MARKETS_URL, params=params, timeout=60)
+            r.raise_for_status()
+        except Exception as exc:
+            log.warning("gamma fee lookup failed: %s", exc)
+            continue
+        for m in r.json():
+            n += conn.execute("UPDATE resolutions SET fee_rate_bps=? WHERE platform='polymarket' AND market_id=?",
+                              (fee_bps_from_gamma(m), m.get("conditionId"))).rowcount
+        conn.commit()
+    return n
+
+
 # ── Driver ──────────────────────────────────────────────────────────────────
 
 def targets(conn, fetch_all: bool) -> tuple[list[tuple], list[tuple]]:
@@ -182,6 +212,8 @@ def main() -> None:
             store_poly(conn, fetched)
             if i % 100 == 0:
                 log.info("poly %d/%d", i, len(poly))
+
+    log.info("polymarket fee schedules filled: %d", backfill_poly_fees(conn, requests.Session()))
 
     client = KalshiClient(api_key_id=config.KALSHI_API_KEY_ID,
                           private_key_pem=config.KALSHI_PRIVATE_KEY, rate_limit=config.KALSHI_RATE_LIMIT)

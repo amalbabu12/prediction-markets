@@ -60,7 +60,8 @@ class TestFees:
 
     def test_polymarket_fee_zero_by_default(self):
         assert polymarket_taker_fee(0.5) == 0.0
-        assert polymarket_taker_fee(0.2, fee_rate_bps=100, contracts=100) == pytest.approx(0.2)
+        # 100 shares x 0.05 x 0.2 x 0.8 = 0.80 dollars
+        assert polymarket_taker_fee(0.2, fee_rate_bps=500, contracts=100) == pytest.approx(0.8)
 
     def test_fee_per_contract(self):
         assert fee_per_contract("kalshi", 0.5, contracts=100) == pytest.approx(0.0175)

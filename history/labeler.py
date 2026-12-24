@@ -77,6 +77,8 @@ def call_groq(model: str, prompt: str, max_tokens: int) -> str:
     }
     if model.startswith("openai/gpt-oss"):
         body["reasoning_effort"] = "low"
+    elif model.startswith("qwen/"):
+        body["reasoning_format"] = "hidden"
     headers = {"Authorization": f"Bearer {config.GROQ_API_KEY}"}
     for attempt in range(6):
         r = requests.post(GROQ_URL, headers=headers, json=body, timeout=120)
@@ -95,22 +97,30 @@ def call_groq(model: str, prompt: str, max_tokens: int) -> str:
     raise RuntimeError("groq call failed after retries")
 
 
-def pending_pairs(conn, labeler: str, limit: Optional[int]) -> list[dict]:
+def pending_pairs(conn, labeler: str, limit: Optional[int],
+                  only_related_by: Optional[str] = None) -> list[dict]:
+    """Unlabelled pairs, most similar first. With ``only_related_by``, only pairs
+    that labeler called something other than unrelated (a second-opinion pass)."""
     sql = """SELECT p.id, p.kalshi_q, p.poly_q, p.kalshi_close, p.poly_end, p.poly_yes_label FROM pairs p
-             WHERE NOT EXISTS (SELECT 1 FROM labels l WHERE l.pair_id = p.id AND l.labeler = ?)
-             ORDER BY p.similarity DESC"""
-    rows = conn.execute(sql + (f" LIMIT {int(limit)}" if limit else ""), (labeler,)).fetchall()
+             WHERE NOT EXISTS (SELECT 1 FROM labels l WHERE l.pair_id = p.id AND l.labeler = ?)"""
+    params: list = [labeler]
+    if only_related_by:
+        sql += """ AND EXISTS (SELECT 1 FROM labels r WHERE r.pair_id = p.id AND r.labeler = ?
+                               AND r.relation != 'unrelated')"""
+        params.append(only_related_by)
+    sql += " ORDER BY p.similarity DESC"
+    rows = conn.execute(sql + (f" LIMIT {int(limit)}" if limit else ""), params).fetchall()
     return [{"id": r[0], "q_a": r[1], "q_b": r[2], "close_a": r[3], "close_b": r[4],
              "yes_label_b": r[5]} for r in rows]
 
 
 def run(labeler: str, db_path: str, batch_size: int, max_requests: int,
-        limit: Optional[int]) -> int:
+        limit: Optional[int], only_related_by: Optional[str] = None) -> int:
     kind, _, model = labeler.partition(":")
     if kind not in ("legacy", "v2") or not model:
         raise ValueError("labeler must look like 'v2:<model>' or 'legacy:<model>'")
     conn = connect(db_path)
-    todo = pending_pairs(conn, labeler, limit)
+    todo = pending_pairs(conn, labeler, limit, only_related_by)
     log.info("%s: %d pairs to label", labeler, len(todo))
     done = 0
     for n_req, start in enumerate(range(0, len(todo), batch_size)):
@@ -140,9 +150,12 @@ def main() -> None:
     ap.add_argument("--batch-size", type=int, default=30)
     ap.add_argument("--max-requests", type=int, default=45)
     ap.add_argument("--limit", type=int, default=None, help="only the top-N pairs by similarity")
+    ap.add_argument("--only-related-by", default=None,
+                    help="second opinion: only pairs this labeler called related")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    n = run(args.labeler, args.db, args.batch_size, args.max_requests, args.limit)
+    n = run(args.labeler, args.db, args.batch_size, args.max_requests, args.limit,
+            args.only_related_by)
     log.info("done: %d labels written", n)
 
 
