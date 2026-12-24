@@ -144,7 +144,8 @@ class TestPollKalshi:
         with patch("stream_markets.time.sleep", side_effect=_stop_after(1)):
             with pytest.raises(StopIteration):
                 stream_markets.poll_kalshi(client, interval=30, deadline=float("inf"))
-        assert "KALSHI" not in capsys.readouterr().out
+        out = capsys.readouterr().out
+        assert "No ticker here" not in out  # only the "poll starting" banner prints
 
     def test_uses_min_created_ts_filter(self):
         """iter_markets is called with min_created_ts on every poll."""
@@ -253,7 +254,7 @@ class TestPollPolymarket:
         with patch("stream_markets.time.sleep", side_effect=_stop_after(1)):
             with pytest.raises(StopIteration):
                 stream_markets.poll_polymarket(client, interval=30, deadline=float("inf"))
-        assert "POLY" not in capsys.readouterr().out
+        assert "No conditionId" not in capsys.readouterr().out  # only the banner prints
 
     def test_poll_error_logged_to_stderr_and_loop_continues(self, capsys):
         client = MagicMock()

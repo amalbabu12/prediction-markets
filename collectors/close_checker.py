@@ -77,7 +77,7 @@ def _oldest_kalshi(session: Session, batch: int) -> list[str]:
     rows = session.execute(
         text("""
             SELECT ticker FROM kalshi_markets
-            WHERE status IS NULL OR status NOT IN ('closed', 'settled')
+            WHERE status IS NULL OR status NOT IN ('closed', 'settled', 'finalized')
             ORDER BY fetched_at ASC NULLS FIRST
             LIMIT :batch
         """),
@@ -133,11 +133,17 @@ def _refresh_kalshi(
         _touch_kalshi(session, ticker)
         return ("error", None)
     except Exception as exc:
-        if _is_http_404(exc):
+        if not _is_http_404(exc):
+            log.warning("kalshi get_market(%s) failed: %s", ticker, exc)
+            return ("error", None)
+        # Settled markets move to the historical archive.
+        try:
+            market = _with_deadline(client.get_historical_market, ticker)
+        except Exception as hist_exc:
+            if not _is_http_404(hist_exc):
+                log.warning("kalshi historical(%s) failed: %s", ticker, hist_exc)
             _touch_kalshi(session, ticker)
             return ("404", None)
-        log.warning("kalshi get_market(%s) failed: %s", ticker, exc)
-        return ("error", None)
 
     new_status = market.get("status")
     new_result = market.get("result")
@@ -231,7 +237,7 @@ def _kalshi_cycle(sf, client: KalshiClient, batch: int) -> None:
             outcome, new_status = _refresh_kalshi(session, client, ticker)
             session.commit()
         counts[outcome] += 1
-        if outcome == "updated" and new_status in ("closed", "settled"):
+        if outcome == "updated" and new_status in ("closed", "settled", "finalized"):
             closed_now += 1
     log.info(
         "kalshi cycle  n=%d  updated=%d  closed_or_settled=%d  unchanged=%d  "

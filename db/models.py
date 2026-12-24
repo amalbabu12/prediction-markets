@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from sqlalchemy import (
     Boolean,
@@ -38,7 +39,7 @@ from sqlalchemy import (
     create_engine,
     event,
 )
-from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
+from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
 
 def _now() -> datetime:
@@ -356,7 +357,10 @@ class WatchedPair(Base):
     __tablename__ = "watched_pairs"
 
     id = Column(Integer, primary_key=True, autoincrement=True)
-    is_same_outcome = Column(Boolean, nullable=False, default=True)
+    is_same_outcome = Column(Boolean, nullable=False, default=True)  # legacy; see relation
+    # One of arb.relations.Relation values; NULL on rows written before it existed,
+    # in which case is_same_outcome is used (True -> same, False -> complement).
+    relation = Column(String)
     # Market A
     id_a = Column(String, index=True, nullable=False)
     platform_a = Column(String, nullable=False)
@@ -374,7 +378,7 @@ class WatchedPair(Base):
     price_yes_b = Column(Float)
     price_no_b = Column(Float)
     # Analysis
-    spread = Column(Float, index=True)   # actual arb profit (using correct formula)
+    spread = Column(Float, index=True)   # net arb edge after fees, latest prices
     confidence_score = Column(Float)
     category = Column(String)
     rationale = Column(Text)
@@ -419,10 +423,32 @@ def init_db(db_path: str) -> sessionmaker:
         cursor.execute("PRAGMA journal_mode=WAL")
         cursor.execute("PRAGMA synchronous=NORMAL")
         cursor.execute("PRAGMA foreign_keys=ON")
+        # Several processes write this file; wait for the lock instead of
+        # failing at once with "database is locked".
+        cursor.execute("PRAGMA busy_timeout=30000")
         cursor.close()
 
     Base.metadata.create_all(engine)
+    _add_missing_columns(engine)
     return sessionmaker(engine, expire_on_commit=False)
+
+
+# Columns added after a table first shipped: (table, column, SQL type).
+_LATE_COLUMNS = (("watched_pairs", "relation", "VARCHAR"),)
+
+
+def _add_missing_columns(engine) -> None:
+    """create_all() never alters existing tables, so add late columns here."""
+    from sqlalchemy import text as _text
+    with engine.begin() as conn:
+        for table, column, sql_type in _LATE_COLUMNS:
+            cols = {row[1] for row in conn.execute(_text(f"PRAGMA table_info({table})"))}
+            if cols and column not in cols:
+                try:
+                    conn.execute(_text(f"ALTER TABLE {table} ADD COLUMN {column} {sql_type}"))
+                except Exception as exc:  # another process added it first
+                    if "duplicate column" not in str(exc).lower():
+                        raise
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────

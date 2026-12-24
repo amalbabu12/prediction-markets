@@ -349,6 +349,12 @@ class KalshiClient:
         data = self._get(f"/markets/{ticker}")
         return data.get("market", data)
 
+    def get_historical_market(self, ticker: str) -> dict:
+        """Settled market from the archive. Kalshi moves finalized markets out of
+        /markets, so /markets/{ticker} 404s for them."""
+        data = self._get(f"/historical/markets/{ticker}")
+        return data.get("market", data)
+
     # ── Orderbook ─────────────────────────────────────────────────────────────
 
     def get_orderbook(self, ticker: str, depth: int = 0) -> dict:

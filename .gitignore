@@ -16,3 +16,5 @@ kalshi_private.pem
 *.log
 arbs_table.html
 docker-compose.override.yml
+.coverage
+logs/

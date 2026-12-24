@@ -1,0 +1,26 @@
+[Unit]
+Description=PredictionMarkets streaming arbitrage detector + WebSocket watcher
+After=network-online.target predm-snapshot.service
+Wants=network-online.target
+Requires=predm-snapshot.service
+
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=markets
+WorkingDirectory=/opt/predictionmarkets
+EnvironmentFile=/etc/predictionmarkets/env
+# bootstrap() embeds every active market on start — allow time before systemd
+# considers the unit failed, and give torch/MiniLM room on a 2 vCPU box.
+ExecStart=/opt/predictionmarkets/.venv/bin/python detect_arbitrage.py \
+    --db ${DB_PATH} \
+    --interval 900 \
+    --lookback 960 \
+    --k 10 \
+    --spread 0.0
+Restart=always
+RestartSec=60
+
+[Install]
+WantedBy=multi-user.target

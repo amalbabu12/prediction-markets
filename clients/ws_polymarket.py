@@ -26,24 +26,16 @@ from typing import Callable, Optional
 import websockets
 import websockets.exceptions
 
+from arb.pricing import best_ask, to_float
+
 log = logging.getLogger(__name__)
 
 WS_URL = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
 
 
 def _book_top_price(levels: list) -> Optional[float]:
-    """
-    Return the price of the top level. Polymarket book entries may be either
-    {"price": "...", "size": "..."} dicts or [price, size] arrays.
-    """
-    if not levels:
-        return None
-    top = levels[0]
-    if isinstance(top, dict):
-        raw = top.get("price")
-    else:
-        raw = top[0]
-    return float(raw) if raw is not None else None
+    """Best ask of a book side. Kept for callers; asks arrive worst-first."""
+    return best_ask(levels)
 
 
 class PolymarketWSClient:
@@ -167,44 +159,36 @@ class PolymarketWSClient:
                 await ws.ping()
 
     def _handle_msg(self, msg: dict) -> None:
-        """Process a single WS message dict."""
-        event_type = msg.get("event_type", "")
-        asset_id = msg.get("asset_id", "")
+        """Turn one WS message into (condition_id, side, best_ask) callbacks.
 
-        price: Optional[float] = None
-
-        if event_type in ("price_change", "last_trade_price"):
-            raw_price = msg.get("price")
-            if raw_price is not None:
-                try:
-                    price = float(raw_price)
-                except (ValueError, TypeError):
-                    pass
-
-        elif event_type == "book":
-            bids = msg.get("bids") or []
-            asks = msg.get("asks") or []
-            try:
-                best_bid = _book_top_price(bids)
-                best_ask = _book_top_price(asks)
-                if best_bid is not None and best_ask is not None:
-                    price = (best_bid + best_ask) / 2.0
-            except (IndexError, KeyError, ValueError, TypeError):
-                pass
-
-        if price is None or not asset_id:
-            return
-
-        mapping = self._token_to_market.get(asset_id)
-        if mapping:
+        Only executable asks are reported; None means the ask side is empty. ``last_trade_price`` and the
+        legacy top-level ``price`` of a price_change are trade/level prices,
+        not something we can buy at, so they are ignored.
+        """
+        for asset_id, ask in self._asks_from(msg):
+            mapping = self._token_to_market.get(asset_id)
+            if mapping is None:
+                continue
+            # ask may be None (empty ask side): the callback clears that side.
             cid, side = mapping
-        else:
-            cid = msg.get("market") or asset_id
-            side = "yes"
-        try:
-            self._on_price(cid, side, price)
-        except Exception as exc:
-            log.debug("on_price callback error: %s", exc)
+            try:
+                self._on_price(cid, side, ask)
+            except Exception as exc:
+                log.warning("on_price callback error: %s", exc)
+
+    @staticmethod
+    def _asks_from(msg: dict) -> list[tuple[str, Optional[float]]]:
+        event_type = msg.get("event_type", "")
+        if event_type == "book":
+            return [(msg.get("asset_id", ""), best_ask(msg.get("asks") or []))]
+        if event_type == "price_change":
+            changes = msg.get("price_changes")
+            if isinstance(changes, list):  # 2026 format: one entry per asset
+                return [(c.get("asset_id", ""), to_float(c.get("best_ask")))
+                        for c in changes if isinstance(c, dict)]
+            if "best_ask" in msg:
+                return [(msg.get("asset_id", ""), to_float(msg.get("best_ask")))]
+        return []
 
     async def _recv_loop(self, ws) -> None:
         """Parse incoming messages and fire the price callback."""

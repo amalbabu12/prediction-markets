@@ -7,17 +7,20 @@ market that arrives, it:
   1. Embeds the question with all-MiniLM-L6-v2
   2. Searches the faiss index for K nearest neighbors (any platform)
   3. Passes the new market + neighbors to an LLM in a single call
-  4. Filters LLM output for cross-platform same-outcome pairs with spread > threshold
-  5. Writes confirmed pairs to the arbitrage_pairs table and prints an alert
+  4. Asks for the logical relation of each pair (same / complement /
+     implication / mutex), see arb.relations
+  5. Registers every related pair in watched_pairs, and alerts when the net
+     edge after fees clears the threshold
+
+ArbitrageWatcher then follows the watched pairs on both WebSockets.
 
 Usage:
     python detect_arbitrage.py [--db PATH] [--interval SECONDS] [--duration HOURS]
                                [--spread THRESHOLD] [--lookback SECONDS] [--k K]
 
 LLM is configured via env vars (or .env):
-    LLM_MODEL     model name (default: gemini-2.0-flash)
-    LLM_API_KEY   API key
-    LLM_BASE_URL  base URL for OpenAI-compatible endpoint (optional)
+    LLM_MODEL     Groq model name (default: openai/gpt-oss-120b)
+    GROQ_API_KEY  API key
 """
 from __future__ import annotations
 
@@ -42,14 +45,29 @@ from clients.ws_polymarket import PolymarketWSClient
 from db.models import init_db, ArbitragePair, WatchedPair
 from forecasting.embedder import embed_questions
 from forecasting.loader import load_markets
-from forecasting.llm import OpenAICompatibleBackend
-from forecasting.relationships import _discover_pairs_in_group, _discover_pairs_in_batch
+from arb.fees import fee_per_contract
+from arb.filters import is_matchable_kalshi_ticker
+from arb.pricing import Quote, kalshi_quote, to_float
+from arb.relations import Relation, best_arb, parse_relation
+from forecasting.llm import LLMDailyLimit, LLMUnavailable, OpenAICompatibleBackend
+from forecasting.relationships import _discover_pairs_in_group, _discover_pairs_in_batch  # noqa: F401
 from stream_markets import poll_kalshi, poll_polymarket, _ts
-from correlations.tagger import KALSHI_SKIP_PREFIXES
 
 logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
 
-ENTRY_SPREAD_THRESHOLD = 0.04
+# Minimum net edge (after taker fees) per $1 payout to raise an alert.
+ENTRY_SPREAD_THRESHOLD = 0.02
+# LLM batches that fail are requeued this many times before being dropped.
+MAX_LLM_ATTEMPTS = 4
+LLM_RETRY_SLEEP_S = 30
+LLM_DAILY_LIMIT_SLEEP_S = 900
+# Order size used to amortise Kalshi's per-order fee rounding.
+ORDER_CONTRACTS = 100
+# Ignore a cached quote older than this (guards against a dead WS connection;
+# both feeds only push on change, so quiet markets legitimately age).
+MAX_QUOTE_AGE_S = 900
+# Re-alert the same pair at most this often unless its edge improves by 0.5c.
+ALERT_INTERVAL_S = 300
 K_NEIGHBORS = 10
 MIN_CONFIDENCE = 0.8
 # Minimum cosine similarity for a cross-platform neighbor to trigger an LLM call.
@@ -64,25 +82,28 @@ LLM_BATCH_SIZE = 5
 # ── Price / question / id extraction from raw API dicts ──────────────────────
 
 def _get_prices(market: dict, platform: str) -> tuple[Optional[float], Optional[float]]:
-    """Return (yes_ask, no_ask) as decimals in [0, 1]."""
+    """Return (yes_ask, no_ask) as decimals in [0, 1].
+
+    Kalshi: via arb.pricing.kalshi_quote (dollar strings or legacy cents).
+    Polymarket (Gamma payload): bestAsk / 1 - bestBid when present, since
+    outcomePrices are mids; falls back to outcomePrices.
+    """
     if platform == "kalshi":
-        yes = market.get("yes_ask")
-        no = market.get("no_ask")
-        return (
-            yes / 100.0 if yes is not None else None,
-            no / 100.0 if no is not None else None,
-        )
+        q = kalshi_quote(market)
+        return q.yes_ask, q.no_ask
+    ask, bid = to_float(market.get("bestAsk")), to_float(market.get("bestBid"))
+    if ask is not None and bid is not None and 0 < ask < 1 and 0 < bid < 1:
+        return ask, round(1.0 - bid, 6)
     prices = market.get("outcomePrices") or []
-    try:
-        yes = float(prices[0]) if len(prices) > 0 else None
-        no = float(prices[1]) if len(prices) > 1 else None
-        if yes is not None and math.isnan(yes):
-            yes = None
-        if no is not None and math.isnan(no):
-            no = None
-        return (yes, no)
-    except (ValueError, TypeError):
-        return (None, None)
+    if isinstance(prices, str):
+        import json as _json
+        try:
+            prices = _json.loads(prices)
+        except ValueError:
+            prices = []
+    yes = to_float(prices[0]) if len(prices) > 0 else None
+    no = to_float(prices[1]) if len(prices) > 1 else None
+    return yes, no
 
 
 def _get_question(market: dict, platform: str) -> str:
@@ -107,39 +128,41 @@ def compute_arb(
     yes_b: float, no_b: float,
     is_same_outcome: bool,
 ) -> tuple[float, str]:
-    """
-    Compute the risk-free arbitrage profit using actual ask prices.
+    """Fee-free arb edge for the legacy same/opposite model.
 
     Returns (profit, strategy) where profit > 0 means a real arb exists.
-
-    Entailment (is_same_outcome=True):
-        Both markets resolve the same way (A=YES ↔ B=YES).
-        Strategy: buy YES on the cheap side, buy NO on the expensive side.
-        Guaranteed payout = $1. Profit = $1 - cost.
-
-    Contradiction (is_same_outcome=False):
-        Markets resolve opposite (A=YES ↔ B=NO).
-        Strategy: buy the same side on both (YES+YES or NO+NO).
-        Guaranteed payout = $1. Profit = $1 - cost.
+    Same outcome: YES A + NO B or YES B + NO A. Opposite: YES+YES or NO+NO.
+    Kept for callers of the old API; new code uses :func:`net_arb`.
     """
-    if is_same_outcome:
-        # buy YES A + NO B  vs  buy YES B + NO A
-        profit_ab = 1.0 - yes_a - no_b
-        profit_ba = 1.0 - yes_b - no_a
-        if profit_ab >= profit_ba:
-            return (profit_ab,
-                    f"BUY YES {{}}.A @ {yes_a:.3f} + BUY NO {{}}.B @ {no_b:.3f}")
-        return (profit_ba,
-                f"BUY YES {{}}.B @ {yes_b:.3f} + BUY NO {{}}.A @ {no_a:.3f}")
-    else:
-        # buy YES on both  vs  buy NO on both
-        profit_yes = 1.0 - yes_a - yes_b
-        profit_no = 1.0 - no_a - no_b
-        if profit_yes >= profit_no:
-            return (profit_yes,
-                    f"BUY YES {{}}.A @ {yes_a:.3f} + BUY YES {{}}.B @ {yes_b:.3f}")
-        return (profit_no,
-                f"BUY NO {{}}.A @ {no_a:.3f} + BUY NO {{}}.B @ {no_b:.3f}")
+    relation = Relation.SAME if is_same_outcome else Relation.COMPLEMENT
+    arb = best_arb(Quote(yes_a, no_a), Quote(yes_b, no_b), relation)
+    if arb is None:
+        return float("-inf"), ""
+    return arb.gross_edge, arb.describe("{}.A", "{}.B").split(" (fees")[0]
+
+
+def net_arb(yes_a, no_a, yes_b, no_b, relation: Relation,
+            platform_a: str, platform_b: str):
+    """Best risk-free legs for ``relation`` after taker fees; None if unpriceable."""
+    platforms = {"a": platform_a, "b": platform_b}
+
+    def fee_fn(leg: str, price: float) -> float:
+        return fee_per_contract(platforms[leg], price, 0.0, ORDER_CONTRACTS)
+
+    return best_arb(Quote(yes_a, no_a), Quote(yes_b, no_b), relation, fee_fn)
+
+
+def _row_relation(value) -> Optional[Relation]:
+    """Relation from a stored/LLM value.
+
+    Legacy rows only have is_same_outcome. True maps to SAME; False is not
+    trusted (the old "opposite" label also covered implications and mutex
+    pairs, which produced fake arbs), so those rows are not traded until
+    re-labelled.
+    """
+    if value is False:
+        return None
+    return parse_relation(value)
 
 
 # ── DB write ──────────────────────────────────────────────────────────────────
@@ -165,12 +188,12 @@ def _upsert_watched_pair(
     sf,
     row_a: dict,
     row_b: dict,
-    is_same_outcome: bool,
+    relation: Relation,
     conf: float,
     category: str,
     rationale: str,
 ) -> None:
-    """Register a semantically related cross-platform pair for continuous price monitoring."""
+    """Register a logically related pair for continuous price monitoring."""
     from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
     yes_a = row_a.get("price_yes")
@@ -178,13 +201,15 @@ def _upsert_watched_pair(
     yes_b = row_b.get("price_yes")
     no_b = row_b.get("price_no")
 
-    if all(v is not None for v in (yes_a, no_a, yes_b, no_b)):
-        spread, _ = compute_arb(yes_a, no_a, yes_b, no_b, is_same_outcome)
-    else:
-        spread = None
+    if not isinstance(relation, Relation):  # legacy callers pass is_same_outcome
+        relation = _row_relation(relation) or Relation.UNRELATED
+    arb = net_arb(yes_a, no_a, yes_b, no_b, relation, row_a["platform"], row_b["platform"])
+    spread = arb.net_edge if arb is not None else None
+    is_same_outcome = relation is Relation.SAME
 
     vals = dict(
         is_same_outcome=is_same_outcome,
+        relation=relation.value,
         id_a=row_a["id"],            platform_a=row_a["platform"],
         question_a=row_a["question"],
         token_id_a=row_a.get("token_id_yes"),
@@ -205,6 +230,7 @@ def _upsert_watched_pair(
             index_elements=["id_a", "id_b"],
             set_={
                 "is_same_outcome": is_same_outcome,
+                "relation": relation.value,
                 "token_id_a": vals["token_id_a"],
                 "token_id_no_a": vals["token_id_no_a"],
                 "token_id_b": vals["token_id_b"],
@@ -315,7 +341,8 @@ class StreamingDetector:
             self._process_batch(batch)
 
     def _process_batch(self, batch: list) -> None:
-        groups = [grp for (_df, grp) in batch]
+        groups = [item[1] for item in batch]
+        log = logging.getLogger(__name__)
         try:
             _t0 = time.time()
             print(
@@ -333,54 +360,62 @@ class StreamingDetector:
                 f"pairs={total_pairs}",
                 flush=True,
             )
+        except LLMUnavailable as exc:
+            self._requeue(batch, exc)
+            return
         except Exception as exc:
-            logging.getLogger(__name__).warning("LLM batch call failed: %s", exc)
+            log.error("LLM batch call failed: %s", exc)
             return
 
         for group, (category, raw_pairs) in zip(groups, results):
-            q_to_row = {r["question"]: r for r in group}
-            anchor_q = group[0]["question"]
-
             for pair in raw_pairs:
-                is_same = pair.get("is_same_outcome")
-                if is_same is None:
-                    continue
-                conf = float(pair.get("confidence_score", 0))
-                if conf < self._min_confidence:
-                    continue
+                self._handle_pair(group, category, pair)
 
-                q_a = pair.get("question_a", "")
-                q_b = pair.get("question_b", "")
-                # Enforce anchor-involvement: skip any pair the LLM returned
-                # that doesn't involve this group's anchor.
-                if anchor_q not in (q_a, q_b):
-                    continue
+    def _requeue(self, batch: list, exc: Exception) -> None:
+        """Put a failed batch back so an outage does not silently drop markets."""
+        log = logging.getLogger(__name__)
+        daily = isinstance(exc, LLMDailyLimit)
+        # A spent daily quota is not the batch's fault: keep it without
+        # consuming one of its attempts.
+        kept = [(df, grp, attempts if daily else attempts + 1) for df, grp, attempts in batch
+                if daily or attempts + 1 < MAX_LLM_ATTEMPTS]
+        log.error("LLM unavailable (%s); requeueing %d/%d groups", exc, len(kept), len(batch))
+        time.sleep(LLM_DAILY_LIMIT_SLEEP_S if daily else LLM_RETRY_SLEEP_S)
+        for item in kept:
+            self._llm_queue.put(item)
 
-                row_a = q_to_row.get(q_a)
-                row_b = q_to_row.get(q_b)
-                if row_a is None or row_b is None:
-                    continue
-                # Allow both cross-platform AND same-platform pairs:
-                # same-platform contradictions (e.g. R wins / D wins of the
-                # same race, both on Polymarket) yield real arbitrage when
-                # yes_a + yes_b < $1 (contradiction) or via NO-NO when same.
+    def _handle_pair(self, group: list[dict], category: str, pair: dict) -> None:
+        relation = _row_relation(pair.get("relation", pair.get("is_same_outcome")))
+        if relation is None or relation is Relation.UNRELATED:
+            return
+        conf = float(pair.get("confidence_score", 0) or 0)
+        if conf < self._min_confidence:
+            return
+        q_to_row = {r["question"]: r for r in group}
+        anchor_q = group[0]["question"]
+        q_a, q_b = pair.get("question_a", ""), pair.get("question_b", "")
+        # Enforce anchor-involvement and orient the relation anchor-first.
+        if q_b == anchor_q and q_a != anchor_q:
+            from arb.relations import flip
+            q_a, q_b, relation = q_b, q_a, flip(relation)
+        if q_a != anchor_q:
+            return
+        row_a, row_b = q_to_row.get(q_a), q_to_row.get(q_b)
+        if row_a is None or row_b is None or row_a is row_b:
+            return
+        rationale = pair.get("rationale", "")
+        # Always register for continuous price monitoring, priced or not.
+        _upsert_watched_pair(self._sf, row_a, row_b, relation, conf, category, rationale)
 
-                yes_a, no_a = row_a.get("price_yes"), row_a.get("price_no")
-                yes_b, no_b = row_b.get("price_yes"), row_b.get("price_no")
-                if any(v is None for v in (yes_a, no_a, yes_b, no_b)):
-                    continue
-                if any(math.isnan(v) for v in (yes_a, no_a, yes_b, no_b)):
-                    continue
-
-                rationale = pair.get("rationale", "")
-                profit, strategy = compute_arb(yes_a, no_a, yes_b, no_b, is_same)
-
-                # Always register for continuous price monitoring.
-                _upsert_watched_pair(self._sf, row_a, row_b, is_same, conf, category, rationale)
-
-                if profit >= self._spread_threshold:
-                    _upsert_pair(self._sf, row_a, row_b, profit, conf, category, rationale)
-                    _print_opportunity(row_a, row_b, profit, conf, strategy)
+        prices = (row_a.get("price_yes"), row_a.get("price_no"),
+                  row_b.get("price_yes"), row_b.get("price_no"))
+        if any(v is None or (isinstance(v, float) and math.isnan(v)) for v in prices):
+            return
+        arb = net_arb(*prices, relation, row_a["platform"], row_b["platform"])
+        if arb is not None and arb.net_edge >= self._spread_threshold:
+            _upsert_pair(self._sf, row_a, row_b, arb.net_edge, conf, category, rationale)
+            _print_opportunity(row_a, row_b, arb.net_edge, conf,
+                               arb.describe("{}.A", "{}.B"))
 
     def bootstrap(self, db_path: str) -> None:
         """Load all existing markets, embed them, build the faiss index."""
@@ -415,9 +450,8 @@ class StreamingDetector:
 
         if not question or not market_id:
             return
-        # Skip Kalshi prefixes with no plausible Polymarket counterpart (parlays,
-        # sports player props, etc.) — see correlations.tagger.KALSHI_SKIP_PREFIXES.
-        if platform == "kalshi" and market_id.startswith(KALSHI_SKIP_PREFIXES):
+        # Skip parlays and player props, which have no Polymarket counterpart.
+        if platform == "kalshi" and not is_matchable_kalshi_ticker(market_id):
             return
 
         emb = self._model.encode([question], normalize_embeddings=True).astype(np.float32)
@@ -431,7 +465,8 @@ class StreamingDetector:
             new_row = {"id": market_id, "platform": platform,
                        "question": question,
                        "price_yes": price_yes, "price_no": price_no,
-                       "token_id_yes": token_id_yes, "token_id_no": token_id_no}
+                       "token_id_yes": token_id_yes, "token_id_no": token_id_no,
+                       "close": market.get("close_time") or market.get("endDate")}
             group = [new_row]
 
             n_total = self._index.ntotal
@@ -465,7 +500,7 @@ class StreamingDetector:
         # Same-platform contradictions (e.g. "Republican wins X" vs "Democrat
         # wins X" both on Polymarket) ARE valid arb pairs and we want them.
         # No cross-platform precondition here — defer to the LLM to find pairs.
-        self._llm_queue.put((pd.DataFrame(group), group))
+        self._llm_queue.put((pd.DataFrame(group), group, 0))
 
 
 # ── Arbitrage watcher (WebSocket-driven) ──────────────────────────────────────
@@ -483,8 +518,8 @@ class ArbitrageWatcher:
       - on_price() is called from WS threads; all shared state is protected
         by locks so the main thread and sync loop are never blocked.
 
-    Price updates in the DB (price_a, price_b, spread, last_checked_at) are
-    written on every callback so the watchlist is always fresh.
+    Price updates in the DB (prices, net edge, last_checked_at) are written at
+    most every 30s per pair, or sooner when the edge moves by 0.5c.
     """
 
     def __init__(
@@ -499,8 +534,8 @@ class ArbitrageWatcher:
         self._sync_interval = sync_interval
         self._log = logging.getLogger("arb-watcher")
 
-        # Price cache: market_id → {"yes": float, "no": float}
-        self._prices: dict[str, dict[str, float]] = {}
+        # Price cache: market_id → {"yes": (ask, monotonic_ts), "no": (...)}
+        self._prices: dict[str, dict[str, tuple[float, float]]] = {}
         self._prices_lock = threading.Lock()
 
         # Pair registry: (id_a, id_b) → pair dict; market_id → list of pair keys
@@ -512,52 +547,95 @@ class ArbitrageWatcher:
         self._kalshi_ws = KalshiWSClient(
             auth_headers_fn=lambda: kalshi_client._auth_headers("GET", "/trade-api/ws/v2"),
             on_price=self._on_price,
+            on_quote=self._on_quote,
         )
         self._poly_ws = PolymarketWSClient(on_price=self._on_price)
 
         # Track which market IDs are already subscribed
         self._subscribed_kalshi: set[str] = set()
         self._subscribed_poly: set[str] = set()
+        # (id_a, id_b) -> (monotonic time, edge) of the last DB write / alert
+        self._last_write: dict[tuple, tuple[float, float]] = {}
+        self._last_alert: dict[tuple, tuple[float, float]] = {}
+        self._gate_lock = threading.Lock()
 
     # ── Price callback (called from WS threads) ───────────────────────────────
 
-    def _on_price(self, market_id: str, side: str, price: float) -> None:
+    def _on_price(self, market_id: str, side: str, price: Optional[float]) -> None:
+        """Single-side update (Polymarket tokens); None clears the side."""
+        self._on_quote(market_id, {side: price})
+
+    def _on_quote(self, market_id: str, sides: dict) -> None:
+        """Apply one or both sides of a market atomically, then re-evaluate."""
+        now = time.monotonic()
         with self._prices_lock:
-            self._prices.setdefault(market_id, {})[side] = price
+            cache = self._prices.setdefault(market_id, {})
+            for side, price in sides.items():
+                if price is None:
+                    cache.pop(side, None)
+                else:
+                    cache[side] = (price, now)
 
         with self._pairs_lock:
             pair_keys = list(self._market_to_pairs.get(market_id, []))
-
         for key in pair_keys:
             with self._pairs_lock:
                 pair = self._pairs.get(key)
-            if pair is None:
-                continue
+            if pair is not None:
+                self._evaluate(key, pair, now)
 
-            with self._prices_lock:
-                prices_a = self._prices.get(pair["id_a"], {})
-                prices_b = self._prices.get(pair["id_b"], {})
-                yes_a, no_a = prices_a.get("yes"), prices_a.get("no")
-                yes_b, no_b = prices_b.get("yes"), prices_b.get("no")
+    def _fresh(self, market_id: str, now: float) -> tuple[Optional[float], Optional[float]]:
+        with self._prices_lock:
+            cache = dict(self._prices.get(market_id, {}))
+        out = []
+        for side in ("yes", "no"):
+            entry = cache.get(side)
+            out.append(entry[0] if entry and now - entry[1] <= MAX_QUOTE_AGE_S else None)
+        return out[0], out[1]
 
-            if any(v is None for v in (yes_a, no_a, yes_b, no_b)):
-                continue
-
-            is_same = pair["is_same_outcome"]
-            profit, strategy = compute_arb(yes_a, no_a, yes_b, no_b, is_same)
+    def _evaluate(self, key, pair: dict, now: float) -> None:
+        yes_a, no_a = self._fresh(pair["id_a"], now)
+        yes_b, no_b = self._fresh(pair["id_b"], now)
+        relation = _row_relation(pair.get("relation") or pair["is_same_outcome"])
+        if relation is None:
+            return
+        # Implications and mutex pairs need only two of the four asks;
+        # net_arb returns None until some strategy has both of its legs.
+        arb = net_arb(yes_a, no_a, yes_b, no_b, relation, pair["platform_a"], pair["platform_b"])
+        if arb is None:
+            return
+        profit = arb.net_edge
+        if self._should_persist(key, profit):
             self._update_pair_prices(pair, yes_a, no_a, yes_b, no_b, profit)
+        if profit >= self._spread_threshold and self._should_alert(key, profit):
+            conf = pair["confidence_score"] or 0.0
+            row_a = {"id": pair["id_a"], "platform": pair["platform_a"],
+                     "question": pair["question_a"], "price_yes": yes_a, "price_no": no_a}
+            row_b = {"id": pair["id_b"], "platform": pair["platform_b"],
+                     "question": pair["question_b"], "price_yes": yes_b, "price_no": no_b}
+            _upsert_pair(self._sf, row_a, row_b, profit, conf,
+                         pair["category"], pair["rationale"])
+            _print_opportunity(row_a, row_b, profit, conf, arb.describe("{}.A", "{}.B"))
 
-            if profit >= self._spread_threshold:
-                conf = pair["confidence_score"] or 0.0
-                row_a = {"id": pair["id_a"], "platform": pair["platform_a"],
-                         "question": pair["question_a"],
-                         "price_yes": yes_a, "price_no": no_a}
-                row_b = {"id": pair["id_b"], "platform": pair["platform_b"],
-                         "question": pair["question_b"],
-                         "price_yes": yes_b, "price_no": no_b}
-                _upsert_pair(self._sf, row_a, row_b, profit, conf,
-                             pair["category"], pair["rationale"])
-                _print_opportunity(row_a, row_b, profit, conf, strategy)
+    def _should_alert(self, key, profit: float) -> bool:
+        return self._gate(self._last_alert, key, profit, ALERT_INTERVAL_S, improve_only=True)
+
+    def _should_persist(self, key, profit: float, min_interval: float = 30.0) -> bool:
+        """Throttle DB writes: at most every 30s per pair unless the edge moved."""
+        return self._gate(self._last_write, key, profit, min_interval, improve_only=False)
+
+    def _gate(self, store: dict, key, profit: float, interval: float, improve_only: bool) -> bool:
+        """True if enough time passed or the edge moved by >= 0.5c (up, if improve_only)."""
+        now = time.monotonic()
+        with self._gate_lock:
+            last = store.get(key)
+            if last and now - last[0] < interval:
+                delta = profit - last[1]
+                moved = delta >= 0.005 if improve_only else abs(delta) >= 0.005
+                if not moved:
+                    return False
+            store[key] = (now, profit)
+            return True
 
     def _update_pair_prices(
         self, pair: dict,
@@ -578,7 +656,7 @@ class ArbitrageWatcher:
                     row.last_checked_at = datetime.now(timezone.utc)
                     session.commit()
         except Exception as exc:
-            self._log.debug("DB update error for pair %s/%s: %s",
+            self._log.warning("DB update error for pair %s/%s: %s",
                             pair["id_a"], pair["id_b"], exc)
 
     # ── Subscription sync ─────────────────────────────────────────────────────
@@ -591,6 +669,7 @@ class ArbitrageWatcher:
                 {
                     "db_id": r.id,
                     "is_same_outcome": r.is_same_outcome,
+                    "relation": r.relation,
                     "id_a": r.id_a, "platform_a": r.platform_a,
                     "question_a": r.question_a,
                     "token_id_a": r.token_id_a, "token_id_no_a": r.token_id_no_a,
@@ -640,11 +719,12 @@ class ArbitrageWatcher:
 
         if new_kalshi:
             self._kalshi_ws.subscribe(new_kalshi)
-            self._log.info("Subscribed to %d Kalshi tickers: %s",
-                           len(new_kalshi), new_kalshi[:5])
+            print(f"[{_ts()}] WATCH   subscribed {len(new_kalshi)} Kalshi tickers "
+                  f"(total {len(self._subscribed_kalshi)})", flush=True)
         if new_poly_tokens:
             self._poly_ws.subscribe(new_poly_tokens, token_to_market)
-            self._log.info("Subscribed to %d Polymarket tokens", len(new_poly_tokens))
+            print(f"[{_ts()}] WATCH   subscribed {len(new_poly_tokens)} Polymarket tokens "
+                  f"(total {len(self._subscribed_poly)})", flush=True)
 
     # ── Main loop ─────────────────────────────────────────────────────────────
 
@@ -686,11 +766,13 @@ def main() -> None:
         args.lookback = args.interval
 
     def backend_factory():
+        extra = {"reasoning_effort": "low"} if config.LLM_MODEL.startswith("openai/gpt-oss") else {}
         return OpenAICompatibleBackend(
             model=config.LLM_MODEL,
             api_key=config.GROQ_API_KEY,
             base_url="https://api.groq.com/openai/v1",
             rpm_limit=5,
+            extra_body=extra,
         )
 
     sf = init_db(args.db)

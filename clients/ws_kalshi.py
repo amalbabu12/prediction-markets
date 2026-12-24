@@ -4,8 +4,8 @@ Kalshi WebSocket client — real-time ticker price feed.
 Connects to the Kalshi Trade API v2 WebSocket, authenticates with RSA-PSS,
 and subscribes to the `ticker` channel for specific market tickers.
 
-Price callback receives (ticker: str, mid_price: float) where mid_price is
-the midpoint of yes_ask and yes_bid converted from cents to [0, 1].
+Price callback receives (ticker, side, ask) where side is "yes" or "no" and
+ask is the executable ask in [0, 1]. The NO ask is derived as 1 - YES bid.
 
 Dynamic subscriptions are thread-safe: call subscribe() from any thread
 and new tickers will be sent to the server on the next loop iteration.
@@ -17,10 +17,11 @@ import asyncio
 import json
 import logging
 import threading
-import time
 from typing import Callable, Optional
 
 import websockets
+
+from arb.pricing import kalshi_quote
 
 log = logging.getLogger(__name__)
 
@@ -45,9 +46,12 @@ class KalshiWSClient:
         self,
         auth_headers_fn: Callable[[], dict[str, str]],
         on_price: Callable[[str, str, float], None],
+        on_quote: Optional[Callable[[str, dict], None]] = None,
     ) -> None:
         self._auth_headers_fn = auth_headers_fn
         self._on_price = on_price
+        # Optional: (ticker, {"yes": ask|None, "no": ask|None}) per update.
+        self._on_quote = on_quote
         self._subscribed: set[str] = set()
         self._pending: list[list[str]] = []     # buffered before loop starts
         self._subscribe_queue: Optional[asyncio.Queue] = None
@@ -154,15 +158,21 @@ class KalshiWSClient:
 
             data = msg.get("msg", {})
             ticker = data.get("market_ticker")
-            yes_ask = data.get("yes_ask")
-            no_ask = data.get("no_ask")
             if ticker is None:
                 continue
+            # Kalshi's ticker channel only carries the YES side (as
+            # yes_*_dollars since 2026); kalshi_quote derives NO ask = 1 - YES bid.
+            quote = kalshi_quote(data)
 
             try:
-                if yes_ask is not None:
-                    self._on_price(ticker, "yes", yes_ask / 100.0)
-                if no_ask is not None:
-                    self._on_price(ticker, "no", no_ask / 100.0)
+                if self._on_quote is not None:
+                    # Both sides in one call so a consumer never sees a new
+                    # YES ask next to a stale NO ask. None clears a side.
+                    self._on_quote(ticker, {"yes": quote.yes_ask, "no": quote.no_ask})
+                else:
+                    if quote.yes_ask is not None:
+                        self._on_price(ticker, "yes", quote.yes_ask)
+                    if quote.no_ask is not None:
+                        self._on_price(ticker, "no", quote.no_ask)
             except Exception as exc:
-                log.debug("on_price callback error: %s", exc)
+                log.warning("on_price callback error: %s", exc)

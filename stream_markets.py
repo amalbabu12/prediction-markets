@@ -28,8 +28,8 @@ import logging
 import sys
 import threading
 import time
+from arb.pricing import kalshi_cents, kalshi_db_fields
 from datetime import datetime, timezone
-from typing import Optional
 
 import config
 from clients.kalshi import KalshiClient
@@ -59,7 +59,8 @@ def print_kalshi(market: dict) -> None:
     ticker = market.get("ticker", "?")
     title = market.get("title", "")
     close = market.get("close_time", "")[:10]
-    yes_ask = market.get("yes_ask", "?")
+    cents = kalshi_cents(market, "yes_ask")
+    yes_ask = "?" if cents is None else cents
     _safe_print(f"[{_ts()}] KALSHI  {ticker:<40s}  yes_ask={yes_ask:>3}c  closes={close}  {title[:60]}")
 
 
@@ -91,18 +92,7 @@ def _upsert_kalshi(SessionFactory, market: dict) -> None:
         subtitle=market.get("subtitle"),
         status=market.get("status"),
         market_type=market.get("market_type"),
-        yes_bid=market.get("yes_bid"),
-        yes_ask=market.get("yes_ask"),
-        no_bid=market.get("no_bid"),
-        no_ask=market.get("no_ask"),
-        last_price=market.get("last_price"),
-        previous_yes_bid=market.get("previous_yes_bid"),
-        previous_yes_ask=market.get("previous_yes_ask"),
-        previous_price=market.get("previous_price"),
-        volume=market.get("volume"),
-        volume_24h=market.get("volume_24h"),
-        open_interest=market.get("open_interest"),
-        liquidity=market.get("liquidity"),
+        **kalshi_db_fields(market),
         result=market.get("result"),
         settlement_value=market.get("settlement_value"),
         open_time=market.get("open_time"),

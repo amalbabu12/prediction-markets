@@ -1,0 +1,16 @@
+[Unit]
+Description=PredictionMarkets initial market snapshot (one-shot seed)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=markets
+WorkingDirectory=/opt/predictionmarkets
+EnvironmentFile=/etc/predictionmarkets/env
+ExecStart=/opt/predictionmarkets/.venv/bin/python main.py snapshot
+TimeoutStartSec=3600
+
+[Install]
+WantedBy=multi-user.target

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import logging
+from arb.pricing import kalshi_db_fields
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -157,18 +158,8 @@ class KalshiCollector:
                     obj.subtitle = m.get("subtitle")
                     obj.status = m.get("status")
                     obj.market_type = m.get("market_type")
-                    obj.yes_bid = m.get("yes_bid")
-                    obj.yes_ask = m.get("yes_ask")
-                    obj.no_bid = m.get("no_bid")
-                    obj.no_ask = m.get("no_ask")
-                    obj.last_price = m.get("last_price")
-                    obj.previous_yes_bid = m.get("previous_yes_bid")
-                    obj.previous_yes_ask = m.get("previous_yes_ask")
-                    obj.previous_price = m.get("previous_price")
-                    obj.volume = m.get("volume")
-                    obj.volume_24h = m.get("volume_24h")
-                    obj.open_interest = m.get("open_interest")
-                    obj.liquidity = m.get("liquidity")
+                    for col, val in kalshi_db_fields(m).items():
+                        setattr(obj, col, val)
                     obj.result = m.get("result")
                     obj.settlement_value = m.get("settlement_value")
                     obj.open_time = m.get("open_time")

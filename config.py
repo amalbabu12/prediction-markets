@@ -27,5 +27,9 @@ KALSHI_RATE_LIMIT: float = float(os.getenv("KALSHI_RATE_LIMIT", "10"))
 POLYMARKET_RATE_LIMIT: float = float(os.getenv("POLYMARKET_RATE_LIMIT", "30"))
 
 GROQ_API_KEY: str | None = os.getenv("GROQ_API_KEY") or None
-LLM_MODEL: str = os.getenv("LLM_MODEL", "llama-3.3-70b-versatile")
+# Groq retired llama-3.3-70b-versatile; requests for it now 404.
+_RETIRED_MODELS = {"llama-3.3-70b-versatile"}
+LLM_MODEL: str = os.getenv("LLM_MODEL") or "openai/gpt-oss-120b"
+if LLM_MODEL in _RETIRED_MODELS:
+    LLM_MODEL = "openai/gpt-oss-120b"
 

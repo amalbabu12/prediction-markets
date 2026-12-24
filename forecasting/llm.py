@@ -35,6 +35,18 @@ logger = logging.getLogger(__name__)
 
 # ── Abstract interface ────────────────────────────────────────────────────────
 
+class LLMUnavailable(RuntimeError):
+    """The backend could not produce a response (retries exhausted, bad model, auth).
+
+    Raised instead of returning "" so callers can retry later rather than
+    mistaking an outage for "no pairs found".
+    """
+
+
+class LLMDailyLimit(LLMUnavailable):
+    """The provider's per-day quota is spent; retrying before it resets is pointless."""
+
+
 class LLMBackend(ABC):
     """
     Minimal async interface for any LLM.
@@ -158,18 +170,24 @@ class OpenAICompatibleBackend(LLMBackend):
                         or "quota" in err.lower()
                         or "too many requests" in err.lower()
                     )
+                    if is_rate_limit and ("per day" in err.lower() or "tokens per day" in err.lower()
+                                          or "requests per day" in err.lower()):
+                        raise LLMDailyLimit(err[:300]) from exc
                     if is_rate_limit:
                         m = _re.search(r"try again in (\d+(?:\.\d+)?)s", err, _re.IGNORECASE)
                         wait = min(60, float(m.group(1)) + 2) if m else min(60, 5 * (2 ** attempt))
                         logger.warning("Rate limited, retrying in %.0fs (attempt %d/%d)", wait, attempt + 1, _retries)
                         await _asyncio.sleep(wait)
                         continue
+                    status = getattr(exc, "status_code", None)
+                    if status in (401, 403, 404) or "model_not_found" in err or "does not exist" in err:
+                        raise LLMUnavailable(f"{self.model}: {err[:300]}") from exc
                     logger.error("generate() failed (attempt %d/%d): %s", attempt + 1, _retries, exc)
                     if attempt < _retries - 1:
                         await _asyncio.sleep(2)
                         continue
             logger.error("generate() exhausted %d retries", _retries)
-            return ""
+            raise LLMUnavailable(f"{self.model}: retries exhausted")
         finally:
             await client.close()
 

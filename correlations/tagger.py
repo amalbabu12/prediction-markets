@@ -25,7 +25,7 @@ from sqlalchemy.orm import Session
 
 import config
 from db.models import KalshiMarket, PolymarketMarket, init_db
-from forecasting.llm import OpenAICompatibleBackend, extract_json
+from forecasting.llm import OpenAICompatibleBackend, extract_json, LLMUnavailable
 from correlations import models  # noqa: F401  — register tables with Base
 from correlations.models import MarketTag, TagDictionary
 from correlations.config import (
@@ -232,11 +232,14 @@ async def _tag_markets_batch(
     omitted (they'll be retried next cycle)."""
     user = _build_batch_user_prompt(markets, tag_dict_rows)
     # Output budget scales with batch size; ~150 tokens per market is generous.
-    raw = await backend.generate(
-        user_prompt=user,
-        system_prompt=SYSTEM_PROMPT,
-        max_new_tokens=150 * len(markets) + 256,
-    )
+    try:
+        raw = await backend.generate(
+            user_prompt=user,
+            system_prompt=SYSTEM_PROMPT,
+            max_new_tokens=150 * len(markets) + 256,
+        )
+    except LLMUnavailable as exc:
+        raise LLMCallFailed(str(exc)) from exc
     if not raw:
         raise LLMCallFailed("empty response from LLM (likely retries exhausted)")
     parsed = extract_json(raw)

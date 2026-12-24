@@ -137,8 +137,10 @@ class TestWatcherOnPrice:
         watcher._on_price("CID-B", "yes", 0.60)
 
         # Still missing CID-B no — no DB update yet
-        assert watcher._prices["TICKER-A"] == {"yes": 0.55, "no": 0.50}
-        assert watcher._prices["CID-B"] == {"yes": 0.60}
+        # Cache entries are (ask, monotonic timestamp)
+        prices = lambda mid: {side: v[0] for side, v in watcher._prices[mid].items()}
+        assert prices("TICKER-A") == {"yes": 0.55, "no": 0.50}
+        assert prices("CID-B") == {"yes": 0.60}
 
     def test_on_price_uses_compute_arb_with_actual_no(self):
         sf = MagicMock()
@@ -174,7 +176,10 @@ class TestWatcherOnPrice:
             watcher._on_price("CID-B", "no", 0.35)
 
         assert "profit" in captured
-        assert captured["profit"] == pytest.approx(0.10, abs=1e-6)
+        # Net of the Kalshi taker fee on the YES leg (Polymarket fee is 0).
+        from arb.fees import fee_per_contract
+        expected = 0.10 - fee_per_contract("kalshi", 0.55)
+        assert captured["profit"] == pytest.approx(expected, abs=1e-6)
         assert captured["row_a"]["price_no"] == 0.35
         assert captured["row_b"]["price_no"] == 0.35
 
@@ -235,10 +240,12 @@ class TestUpsertWatchedPair:
             assert pair.price_yes_b == pytest.approx(0.60)
             assert pair.price_no_b == pytest.approx(0.35)
             assert pair.token_id_no_b == "tok-no"
-            # Spread should use compute_arb, not abs(yes_a - yes_b)
-            # Entailment best: buy YES A (0.55) + NO B (0.35) = 0.90, profit=0.10
-            assert pair.spread == pytest.approx(0.10, abs=1e-6)
+            # Spread is the net edge: YES A (0.55) + NO B (0.35) = 0.90 cost,
+            # gross 0.10, minus the Kalshi taker fee on the 0.55 leg.
+            from arb.fees import fee_per_contract
+            assert pair.spread == pytest.approx(0.10 - fee_per_contract("kalshi", 0.55), abs=1e-6)
             assert pair.is_same_outcome is True
+            assert pair.relation == "same"
 
 
 # ── Full pipeline: detector → LLM (mock) → watched pair → watcher → alert ───
@@ -291,12 +298,12 @@ class TestFullPipeline:
             }
         ]
 
-        async def fake_discover(backend, group_df):
-            return ("crypto", mock_llm_result)
+        async def fake_discover(backend, groups):
+            return [("crypto", mock_llm_result) for _ in groups]
 
         backend_factory = MagicMock
 
-        with patch("detect_arbitrage._discover_pairs_in_group", side_effect=fake_discover):
+        with patch("detect_arbitrage._discover_pairs_in_batch", side_effect=fake_discover):
             detector = StreamingDetector(
                 backend_factory=backend_factory, sf=sf,
                 spread_threshold=0.02, k=10, min_confidence=0.8,
@@ -390,9 +397,12 @@ class TestFullPipeline:
             watcher._on_price(wp.id_b, "yes", 0.60)
             watcher._on_price(wp.id_b, "no", 0.33)
 
-        assert len(alerts) == 1
-        assert alerts[0]["profit"] == pytest.approx(0.12, abs=1e-6)
-        assert alerts[0]["no_a"] == 0.35
-        assert alerts[0]["no_b"] == 0.33
-        assert "BUY YES" in alerts[0]["strategy"]
-        assert "BUY NO" in alerts[0]["strategy"]
+        # The NO A + YES B leg pair (0.35 + 0.60) is already an arb once three
+        # prices are in; the fourth price unlocks the better YES A + NO B pair.
+        from arb.fees import fee_per_contract
+        assert len(alerts) == 2
+        final = alerts[-1]
+        assert final["profit"] == pytest.approx(0.12 - fee_per_contract("kalshi", 0.55), abs=1e-6)
+        assert final["no_a"] == 0.35
+        assert final["no_b"] == 0.33
+        assert "BUY YES" in final["strategy"] and "BUY NO" in final["strategy"]
