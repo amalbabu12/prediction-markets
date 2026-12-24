@@ -218,3 +218,33 @@ def test_watcher_drops_pairs_removed_from_db():
     w._market_to_pairs = {"K1": [("K1", "C1")], "C1": [("K1", "C1")], "K2": [("K2", "C2")], "C2": [("K2", "C2")]}
     w._drop_removed({("K1", "C1")})
     assert list(w._pairs) == [("K1", "C1")] and w._market_to_pairs["K2"] == []
+
+
+def test_repeat_alert_upserts_instead_of_failing(tmp_path):
+    from db.models import ArbitragePair, init_db
+    from detect_arbitrage import _upsert_pair
+    sf = init_db(str(tmp_path / "m.db"))
+    a = {"id": "K", "platform": "kalshi", "question": "q", "price_yes": 0.4}
+    b = {"id": "C", "platform": "polymarket", "question": "q", "price_yes": 0.5}
+    _upsert_pair(sf, a, b, 0.05, 0.9, "", "")
+    _upsert_pair(sf, a, b, 0.08, 0.9, "", "")
+    with sf() as s:
+        rows = s.query(ArbitragePair).all()
+        assert len(rows) == 1 and rows[0].spread == 0.08
+
+
+def test_alert_hook_runs_even_if_alert_row_write_fails():
+    from detect_arbitrage import ArbitrageWatcher
+    hook = MagicMock()
+    with patch("detect_arbitrage.KalshiWSClient"), patch("detect_arbitrage.PolymarketWSClient"):
+        w = ArbitrageWatcher(sf=MagicMock(), kalshi_client=MagicMock(), spread_threshold=0.02, on_alert=hook)
+    pair = {**PAIR, "is_same_outcome": True, "confidence_score": 0.9, "category": "", "rationale": ""}
+    w._pairs[("K1", "C1")] = pair
+    w._market_to_pairs = {"K1": [("K1", "C1")], "C1": [("K1", "C1")]}
+    with patch("detect_arbitrage._print_opportunity"), \
+         patch("detect_arbitrage._upsert_pair", side_effect=Exception("UNIQUE constraint failed")), \
+         patch.object(w, "_update_pair_prices"), patch("detect_arbitrage.threading.Thread") as th:
+        th.return_value.start.side_effect = lambda: w._run_alert_hook(*th.call_args.kwargs["args"])
+        w._on_price("C1", "no", 0.41)
+        w._on_quote("K1", {"yes": 0.40, "no": 0.62})
+    assert hook.call_count == 1

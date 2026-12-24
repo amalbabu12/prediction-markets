@@ -169,18 +169,24 @@ def _row_relation(value) -> Optional[Relation]:
 
 def _upsert_pair(sf, row_a: dict, row_b: dict, spread: float, conf: float,
                  category: str, rationale: str) -> None:
-    pair = ArbitragePair(
+    """Insert or update the alert row for (id_a, id_b).
+
+    session.merge() only matches on the primary key, so a repeat alert for the
+    same pair used to violate the (id_a, id_b) unique constraint."""
+    from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+
+    vals = dict(
         id_a=row_a["id"],          platform_a=row_a["platform"],
         question_a=row_a["question"], price_a=row_a.get("price_yes"),
         id_b=row_b["id"],          platform_b=row_b["platform"],
         question_b=row_b["question"], price_b=row_b.get("price_yes"),
-        spread=spread,
-        confidence_score=conf,
-        category=category,
-        rationale=rationale,
+        spread=spread, confidence_score=conf, category=category, rationale=rationale,
     )
+    stmt = sqlite_insert(ArbitragePair).values(**vals).on_conflict_do_update(
+        index_elements=["id_a", "id_b"],
+        set_={k: vals[k] for k in ("price_a", "price_b", "spread", "confidence_score")})
     with sf() as session:
-        session.merge(pair)
+        session.execute(stmt)
         session.commit()
 
 
@@ -619,8 +625,11 @@ class ArbitrageWatcher:
                      "question": pair["question_a"], "price_yes": yes_a, "price_no": no_a}
             row_b = {"id": pair["id_b"], "platform": pair["platform_b"],
                      "question": pair["question_b"], "price_yes": yes_b, "price_no": no_b}
-            _upsert_pair(self._sf, row_a, row_b, profit, conf,
-                         pair["category"], pair["rationale"])
+            try:
+                _upsert_pair(self._sf, row_a, row_b, profit, conf,
+                             pair["category"], pair["rationale"])
+            except Exception as exc:  # never let a DB hiccup swallow the alert
+                self._log.warning("alert row write failed for %s/%s: %s", pair["id_a"], pair["id_b"], exc)
             _print_opportunity(row_a, row_b, profit, conf, arb.describe("{}.A", "{}.B"))
             if self._on_alert is not None:
                 prices = {"yes_a": yes_a, "no_a": no_a, "yes_b": yes_b, "no_b": no_b}
