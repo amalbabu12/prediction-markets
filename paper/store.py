@@ -39,7 +39,7 @@ CREATE TABLE IF NOT EXISTS paper_trades (
     fees        REAL NOT NULL,      -- per contract
     net_edge    REAL NOT NULL,      -- per contract, locked in at entry
     cost        REAL NOT NULL,      -- dollars
-    status      TEXT NOT NULL DEFAULT 'open',   -- open | settled | void
+    status      TEXT NOT NULL DEFAULT 'open',   -- open | settled | void | invalid
     result_a    TEXT, result_b TEXT,
     payout      REAL, pnl REAL,     -- dollars
     settled_at  TEXT,
@@ -64,6 +64,14 @@ def connect(path: str = DEFAULT_PATH) -> sqlite3.Connection:
 def has_position(conn, id_a: str, id_b: str) -> bool:
     return conn.execute("SELECT 1 FROM paper_trades WHERE id_a=? AND id_b=?",
                         (id_a, id_b)).fetchone() is not None
+
+
+def alerted_recently(conn, id_a: str, id_b: str, reason_prefix: str, hours: float = 6) -> bool:
+    """True if this pair logged a skip with this reason in the last ``hours``."""
+    return conn.execute(
+        """SELECT 1 FROM alerts WHERE id_a=? AND id_b=? AND reason LIKE ? AND
+           ts > strftime('%Y-%m-%dT%H:%M:%S', 'now', ?)""",
+        (id_a, id_b, reason_prefix + "%", f"-{hours} hours")).fetchone() is not None
 
 
 def record_alert(conn, pair: dict, arb, ladder: list[Fill], fill: Optional[Fill],

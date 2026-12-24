@@ -31,6 +31,9 @@ from paper.fills import best_fill, size_ladder
 log = logging.getLogger("paper")
 GAMMA_MARKETS_URL = "https://gamma-api.polymarket.com/markets"
 UNKNOWN_FEE_BPS = 500.0
+# Cross-venue edges this large have so far always been a rules mismatch or bad
+# data (e.g. "trace counts" vs ">= 0.1 inch" snow markets). Logged, not traded.
+MAX_BELIEVABLE_EDGE = 0.15
 
 
 def is_paper_pair(pair: dict) -> bool:
@@ -67,6 +70,12 @@ class PaperTrader:
             return
         with self._lock:
             if store.has_position(self._conn, pair["id_a"], pair["id_b"]):
+                return
+            if arb.net_edge > MAX_BELIEVABLE_EDGE:
+                if not store.alerted_recently(self._conn, pair["id_a"], pair["id_b"], "edge too large"):
+                    store.record_alert(self._conn, pair, arb, [], None, "edge too large to trust")
+                    log.info("PAPER SKIP %s/%s: edge %.3f too large to trust",
+                             pair["id_a"], pair["id_b"][:12], arb.net_edge)
                 return
             asks_a = books.fetch_kalshi(self._kalshi, pair["id_a"])[arb.side_a]
             token = pair["token_id_b"] if arb.side_b == "yes" else pair["token_id_no_b"]

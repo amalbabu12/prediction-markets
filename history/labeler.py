@@ -101,7 +101,8 @@ def pending_pairs(conn, labeler: str, limit: Optional[int],
                   only_related_by: Optional[str] = None) -> list[dict]:
     """Unlabelled pairs, most similar first. With ``only_related_by``, only pairs
     that labeler called something other than unrelated (a second-opinion pass)."""
-    sql = """SELECT p.id, p.kalshi_q, p.poly_q, p.kalshi_close, p.poly_end, p.poly_yes_label FROM pairs p
+    sql = """SELECT p.id, p.kalshi_q, p.poly_q, p.kalshi_close, p.poly_end, p.poly_yes_label,
+                    p.kalshi_rules, p.poly_rules FROM pairs p
              WHERE NOT EXISTS (SELECT 1 FROM labels l WHERE l.pair_id = p.id AND l.labeler = ?)"""
     params: list = [labeler]
     if only_related_by:
@@ -111,7 +112,7 @@ def pending_pairs(conn, labeler: str, limit: Optional[int],
     sql += " ORDER BY p.similarity DESC"
     rows = conn.execute(sql + (f" LIMIT {int(limit)}" if limit else ""), params).fetchall()
     return [{"id": r[0], "q_a": r[1], "q_b": r[2], "close_a": r[3], "close_b": r[4],
-             "yes_label_b": r[5]} for r in rows]
+             "yes_label_b": r[5], "rules_a": r[6], "rules_b": r[7]} for r in rows]
 
 
 def run(labeler: str, db_path: str, batch_size: int, max_requests: int,
@@ -134,9 +135,12 @@ def run(labeler: str, db_path: str, batch_size: int, max_requests: int,
             log.warning("daily budget exhausted for %s: %s", model, exc)
             break
         labels = parse_labels(kind, raw, {p["id"] for p in local})
-        rows = [(batch[i - 1]["id"], labeler, rel, conf) for i, (rel, conf) in labels.items()]
-        conn.executemany("INSERT OR REPLACE INTO labels (pair_id, labeler, relation, confidence)"
-                         " VALUES (?,?,?,?)", rows)
+        # rationale records whether the model saw resolution rules for the pair
+        rows = [(batch[i - 1]["id"], labeler, rel, conf,
+                 "with-rules" if (batch[i - 1].get("rules_a") or batch[i - 1].get("rules_b")) else None)
+                for i, (rel, conf) in labels.items()]
+        conn.executemany("INSERT OR REPLACE INTO labels (pair_id, labeler, relation, confidence, rationale)"
+                         " VALUES (?,?,?,?,?)", rows)
         conn.commit()
         done += len(rows)
         log.info("%s request %d: %d/%d labelled", labeler, n_req + 1, len(rows), len(batch))

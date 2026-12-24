@@ -16,7 +16,9 @@ def hdb(tmp_path):
     conn = connect(str(tmp_path / "h.db"))
     rows = [(i, f"K{i}", f"Kalshi q{i}", "2026-04-01T00:00:00Z", f"C{i}", f"Poly q{i}",
              "2026-04-01T00:00:00Z", f"T{i}", None, 1 - i / 100, "Yes") for i in range(1, 6)]
-    conn.executemany("INSERT INTO pairs VALUES (?,?,?,?,?,?,?,?,?,?,?)", rows)
+    conn.executemany("""INSERT INTO pairs (id, kalshi_ticker, kalshi_q, kalshi_close, poly_cid, poly_q,
+                        poly_end, poly_token_yes, poly_token_no, similarity, poly_yes_label)
+                        VALUES (?,?,?,?,?,?,?,?,?,?,?)""", rows)
     conn.commit()
     return conn
 

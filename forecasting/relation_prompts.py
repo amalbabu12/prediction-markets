@@ -32,6 +32,7 @@ the longer one.
 - Game/map/set winner is NOT the same as match/series winner.
 - Different thresholds, dates, units, or "at least" vs "exactly" break "same".
 - A draw, tie, cancellation or a third candidate breaks "complement" (use mutex).
+- When resolution rules are given they override the titles. Compare the data source/station, thresholds, how a trace or tie is counted, and the cut-off time. "Any amount incl. a trace" vs "0.1 inch or more" is NOT same: the stricter market implies the looser one.
 - If you are unsure, answer unrelated."""
 
 PAIRWISE_SYSTEM = (
@@ -81,5 +82,20 @@ def format_pairs(pairs: list[dict], with_dates: bool = True) -> str:
         db = f" [closes {str(p.get('close_b') or '?')[:10]}]" if with_dates else ""
         label = p.get("yes_label_b")
         yes_b = f' (B resolves YES if the outcome is "{label}")' if label and label.lower() != "yes" else ""
-        lines.append(f"{p['id']}. A: {p['q_a']}{da}\n   B: {p['q_b']}{yes_b}{db}")
+        line = f"{p['id']}. A: {p['q_a']}{da}\n   B: {p['q_b']}{yes_b}{db}"
+        if p.get("rules_a") or p.get("rules_b"):
+            line += (f"\n   A rules: {_clip(p.get('rules_a'))}"
+                     f"\n   B rules: {_clip(p.get('rules_b'))}")
+        lines.append(line)
     return "\n".join(lines)
+
+
+RULES_CHARS = 450
+
+
+def _clip(text) -> str:
+    """Single-line, length-capped resolution rules (keeps prompts within token limits)."""
+    if not text:
+        return "(not available)"
+    flat = " ".join(str(text).split())
+    return flat if len(flat) <= RULES_CHARS else flat[:RULES_CHARS] + "..."

@@ -67,7 +67,7 @@ class TestTrader:
         assert not is_paper_pair({**PAIR, "platform_a": "polymarket"})
 
     def test_alert_opens_one_position_using_real_depth(self, trader):
-        arb = Arb("yes", "no", 0.42, 0.41, 0.0)
+        arb = Arb("yes", "no", 0.45, 0.45, 0.0)
         with patch("paper.books.fetch_kalshi", return_value=books.kalshi_asks(KALSHI_BOOK)), \
              patch("paper.books.fetch_poly", return_value=books.poly_asks(POLY_BOOK)) as fp:
             trader.on_alert(PAIR, arb, {})
@@ -80,7 +80,7 @@ class TestTrader:
     def test_thin_book_logged_not_traded(self, trader):
         with patch("paper.books.fetch_kalshi", return_value={"yes": [], "no": []}), \
              patch("paper.books.fetch_poly", return_value=[]):
-            trader.on_alert(PAIR, Arb("yes", "no", 0.42, 0.41, 0.0), {})
+            trader.on_alert(PAIR, Arb("yes", "no", 0.45, 0.45, 0.0), {})
         row = trader._conn.execute("SELECT filled, reason FROM alerts").fetchone()
         assert row == (0, "books too thin")
         assert store.open_trades(trader._conn) == []
@@ -88,7 +88,7 @@ class TestTrader:
     def test_settlement_pays_relation_outcome(self, trader):
         with patch("paper.books.fetch_kalshi", return_value=books.kalshi_asks(KALSHI_BOOK)), \
              patch("paper.books.fetch_poly", return_value=books.poly_asks(POLY_BOOK)):
-            trader.on_alert(PAIR, Arb("yes", "no", 0.42, 0.41, 0.0), {})
+            trader.on_alert(PAIR, Arb("yes", "no", 0.45, 0.45, 0.0), {})
         t = store.open_trades(trader._conn)[0]
         with patch("paper.trader.kalshi_market", return_value=({"result": "yes"}, True)), \
              patch("paper.trader.poly_resolution", return_value="yes"):
@@ -100,7 +100,7 @@ class TestTrader:
     def test_unresolved_stays_open(self, trader):
         with patch("paper.books.fetch_kalshi", return_value=books.kalshi_asks(KALSHI_BOOK)), \
              patch("paper.books.fetch_poly", return_value=books.poly_asks(POLY_BOOK)):
-            trader.on_alert(PAIR, Arb("yes", "no", 0.42, 0.41, 0.0), {})
+            trader.on_alert(PAIR, Arb("yes", "no", 0.45, 0.45, 0.0), {})
         with patch("paper.trader.kalshi_market", return_value=({"result": ""}, False)), \
              patch("paper.trader.poly_resolution", return_value=None):
             assert trader.settle_open() == 0
@@ -162,3 +162,46 @@ def test_status_report(tmp_path):
     c = store.connect(str(tmp_path / "p.db"))
     out = report(c, markets_db=str(tmp_path / "missing.db"))
     assert "alerts: 0" in out and "settled: 0" in out
+
+
+class TestRules:
+    def test_prompt_includes_clipped_rules(self):
+        from forecasting.relation_prompts import RULES_CHARS, format_pairs
+        out = format_pairs([{"id": 1, "q_a": "snow?", "q_b": "snow?", "rules_a": "trace counts\nas yes",
+                             "rules_b": "x" * 1000}])
+        assert "A rules: trace counts as yes" in out
+        assert "x" * RULES_CHARS + "..." in out and "x" * (RULES_CHARS + 1) not in out
+        assert "rules" not in format_pairs([{"id": 1, "q_a": "a", "q_b": "b"}])
+
+    def test_rule_blind_related_labels_dropped_for_relabel(self, tmp_path):
+        from history.db import connect
+        from paper.discover import drop_rule_blind_labels
+        c = connect(str(tmp_path / "l.db"))
+        c.execute("INSERT INTO pairs (id, kalshi_ticker, kalshi_q, poly_cid, poly_q, kalshi_rules) "
+                  "VALUES (1,'K','q','C','q','trace counts')")
+        c.executemany("INSERT INTO labels VALUES (1,?,?,0.9,?)",
+                      [("a", "same", None), ("b", "unrelated", None), ("c", "same", "with-rules")])
+        assert drop_rule_blind_labels(c) == 1
+        assert {r[0] for r in c.execute("SELECT labeler FROM labels")} == {"b", "c"}
+
+    def test_demote_removes_paper_pairs_no_longer_agreed(self, tmp_path):
+        from db.models import WatchedPair, init_db
+        from paper.discover import demote
+        sf = init_db(str(tmp_path / "m.db"))
+        with sf() as s:
+            for a, cat in (("K1", "paper"), ("K2", "paper"), ("K3", "other")):
+                s.add(WatchedPair(is_same_outcome=True, id_a=a, platform_a="kalshi", question_a="q",
+                                  id_b="C", platform_b="polymarket", question_b="q", category=cat))
+            s.commit()
+        assert demote(sf, {("K1", "C")}) == 1
+        with sf() as s:
+            assert sorted(r.id_a for r in s.query(WatchedPair)) == ["K1", "K3"]
+
+
+def test_huge_edge_logged_not_traded(trader):
+    with patch("paper.books.fetch_kalshi") as fk:
+        trader.on_alert(PAIR, Arb("no", "yes", 0.17, 0.40, 0.01), {})
+        trader.on_alert(PAIR, Arb("no", "yes", 0.17, 0.40, 0.01), {})
+    fk.assert_not_called()
+    assert store.open_trades(trader._conn) == []
+    assert trader._conn.execute("SELECT COUNT(*), MIN(reason) FROM alerts").fetchone() == (1, "edge too large to trust")

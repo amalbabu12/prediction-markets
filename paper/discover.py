@@ -35,8 +35,10 @@ GAMMA_MARKETS_URL = "https://gamma-api.polymarket.com/markets"
 MIN_POLY_VOLUME = 1000.0
 
 
-def kalshi_open(client: KalshiClient, days: float, max_pages: int = 200) -> list[tuple]:
-    """(ticker, question, close_time) for open, quoted, non-parlay markets."""
+def kalshi_open(client: KalshiClient, days: float, max_pages: int = 200,
+                rules: dict | None = None) -> list[tuple]:
+    """(ticker, question, close_time) for open, quoted, non-parlay markets.
+    Fills ``rules`` (ticker -> resolution rules) when given."""
     max_close = int(time.time() + days * 86400)
     out, cursor = [], None
     for _ in range(max_pages):
@@ -53,6 +55,8 @@ def kalshi_open(client: KalshiClient, days: float, max_pages: int = 200) -> list
             sub = m.get("yes_sub_title") or m.get("subtitle")
             q = f"{m['title']} — {sub}" if sub and sub not in m["title"] else m["title"]
             out.append((t, q.strip(), m.get("close_time")))
+            if rules is not None:
+                rules[t] = kalshi_rules_text(m)
         cursor = data.get("cursor")
         if not cursor:
             break
@@ -60,6 +64,10 @@ def kalshi_open(client: KalshiClient, days: float, max_pages: int = 200) -> list
 
 
 POLY_PAGE = 100  # Gamma caps page size at 100 regardless of ``limit``
+
+
+def kalshi_rules_text(m: dict) -> str:
+    return " ".join(x for x in (m.get("rules_primary"), m.get("rules_secondary")) if x)
 
 
 def _gamma_pages(session, params: dict, max_pages: int):
@@ -98,7 +106,8 @@ def poly_open(session: requests.Session, days: float, max_pages: int = 20) -> li
                 if len(tokens) != 2 or not m.get("enableOrderBook") or not m.get("question"):
                     continue
                 seen[m["conditionId"]] = (m["conditionId"], m["question"], m.get("endDate"),
-                                          tokens[0], tokens[1], yes_label(m.get("outcomes")))
+                                          tokens[0], tokens[1], yes_label(m.get("outcomes")),
+                                          m.get("description") or "")
     return list(seen.values())
 
 
@@ -106,7 +115,8 @@ def discover(days: float, db_path: str) -> int:
     client = KalshiClient(api_key_id=config.KALSHI_API_KEY_ID,
                           private_key_pem=config.KALSHI_PRIVATE_KEY,
                           rate_limit=config.KALSHI_RATE_LIMIT)
-    kalshi = kalshi_open(client, days)
+    k_rules: dict[str, str] = {}
+    kalshi = kalshi_open(client, days, rules=k_rules)
     poly = poly_open(requests.Session(), days)
     log.info("open pools: kalshi=%d poly=%d", len(kalshi), len(poly))
     if not kalshi or not poly:
@@ -119,15 +129,59 @@ def discover(days: float, db_path: str) -> int:
     p_emb = embed([p[1] for p in poly], model)
     pairs = match(kalshi, [p[:5] for p in poly], k_emb, p_emb)
     labels = {p[0]: p[5] for p in poly}
+    p_rules = {p[0]: p[6] for p in poly}
     conn = connect(db_path)
     conn.executemany(
         """INSERT OR IGNORE INTO pairs (kalshi_ticker, kalshi_q, kalshi_close, poly_cid, poly_q,
-           poly_end, poly_token_yes, poly_token_no, similarity, poly_yes_label)
-           VALUES (?,?,?,?,?,?,?,?,?,?)""", [(*p, labels.get(p[3])) for p in pairs])
+           poly_end, poly_token_yes, poly_token_no, similarity, poly_yes_label,
+           kalshi_rules, poly_rules)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+        [(*p, labels.get(p[3]), k_rules.get(p[0]), p_rules.get(p[3])) for p in pairs])
     conn.commit()
     log.info("candidate pairs: %d new matches (total %d)", len(pairs),
              conn.execute("SELECT COUNT(*) FROM pairs").fetchone()[0])
     return len(pairs)
+
+
+def fill_rules(conn, client: KalshiClient, session: requests.Session) -> int:
+    """Fetch resolution rules for pairs that lack them (pairs found before rules
+    were stored). Only pairs some labeler called related, to bound API calls."""
+    rows = conn.execute("""SELECT DISTINCT p.kalshi_ticker, p.poly_cid FROM pairs p
+        WHERE (p.kalshi_rules IS NULL OR p.poly_rules IS NULL)
+          AND EXISTS (SELECT 1 FROM labels l WHERE l.pair_id = p.id AND l.relation != 'unrelated')""").fetchall()
+    n = 0
+    for ticker in {r[0] for r in rows}:
+        try:
+            text = kalshi_rules_text(client._get(f"/markets/{ticker}", {}).get("market", {}))
+        except Exception as exc:
+            log.warning("kalshi rules %s: %s", ticker, exc)
+            continue
+        n += conn.execute("UPDATE pairs SET kalshi_rules=? WHERE kalshi_ticker=?", (text, ticker)).rowcount
+    cids = sorted({r[1] for r in rows})
+    for i in range(0, len(cids), 50):
+        chunk = cids[i:i + 50]
+        try:
+            r = session.get(GAMMA_MARKETS_URL, params=[("limit", "100")] +
+                            [("condition_ids", c) for c in chunk], timeout=60)
+            r.raise_for_status()
+        except Exception as exc:
+            log.warning("gamma rules: %s", exc)
+            continue
+        for m in r.json():
+            n += conn.execute("UPDATE pairs SET poly_rules=? WHERE poly_cid=?",
+                              (m.get("description") or "", m.get("conditionId"))).rowcount
+    conn.commit()
+    log.info("resolution rules filled on %d pair rows", n)
+    return n
+
+
+def drop_rule_blind_labels(conn) -> int:
+    """Delete related-labels made before rules were in the prompt, so they are
+    redone with the rules (unrelated labels are kept: rules can't add a link)."""
+    n = conn.execute("""DELETE FROM labels WHERE relation != 'unrelated' AND rationale IS NULL
+        AND pair_id IN (SELECT id FROM pairs WHERE kalshi_rules IS NOT NULL)""").rowcount
+    conn.commit()
+    return n
 
 
 def agreed_pairs(conn, min_conf: float) -> list[tuple]:
@@ -153,8 +207,22 @@ def promote(db_path: str, markets_db: str, min_conf: float) -> int:
         _upsert_watched_pair(sf, row_a, row_b, Relation(rel), conf, "paper",
                              f"agreed by {n_lab} labeler(s)")
         n += 1
-    log.info("watched pairs promoted: %d", n)
+    keep = {(r[0], r[2]) for r in agreed_pairs(conn, min_conf)}
+    demoted = demote(sf, keep)
+    log.info("watched pairs promoted: %d, demoted: %d", n, demoted)
     return n
+
+
+def demote(sf, keep: set[tuple[str, str]]) -> int:
+    """Remove paper watched pairs whose labelers no longer agree."""
+    from db.models import WatchedPair
+    with sf() as session:
+        rows = session.query(WatchedPair).filter(WatchedPair.category == "paper").all()
+        gone = [r for r in rows if (r.id_a, r.id_b) not in keep]
+        for r in gone:
+            session.delete(r)
+        session.commit()
+    return len(gone)
 
 
 def main() -> None:
@@ -167,12 +235,22 @@ def main() -> None:
     ap.add_argument("--min-confidence", type=float, default=0.8)
     ap.add_argument("--label-only", action="store_true")
     ap.add_argument("--promote-only", action="store_true")
+    ap.add_argument("--fill-rules", action="store_true",
+                    help="fetch rules for older pairs and redo their related-labels")
+    ap.add_argument("--batch-size", type=int, default=15)
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    if not (args.label_only or args.promote_only):
+    if not (args.label_only or args.promote_only or args.fill_rules):
         discover(args.days, args.db)
+    if args.fill_rules:
+        conn = connect(args.db)
+        fill_rules(conn, KalshiClient(api_key_id=config.KALSHI_API_KEY_ID,
+                                      private_key_pem=config.KALSHI_PRIVATE_KEY,
+                                      rate_limit=config.KALSHI_RATE_LIMIT), requests.Session())
+        log.info("rule-blind labels dropped: %d", drop_rule_blind_labels(conn))
     if not args.promote_only:
-        labeler.run(args.labeler, args.db, 30, args.max_requests, None)
+        # Pairs with rules first: they are the ones worth a label.
+        labeler.run(args.labeler, args.db, args.batch_size, args.max_requests, None)
     promote(args.db, args.markets_db, args.min_confidence)
 
 

@@ -79,7 +79,9 @@ CREATE TABLE IF NOT EXISTS fetch_log (
 
 
 # Columns added after the first release: (table, column, type).
-LATE_COLUMNS = (("pairs", "poly_yes_label", "TEXT"),)
+LATE_COLUMNS = (("pairs", "poly_yes_label", "TEXT"),
+                ("pairs", "kalshi_rules", "TEXT"),   # resolution rules text, when known
+                ("pairs", "poly_rules", "TEXT"))
 
 
 def connect(path: str = DEFAULT_PATH) -> sqlite3.Connection:
