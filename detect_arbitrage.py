@@ -32,7 +32,7 @@ import os
 import queue
 import threading
 import time
-from typing import Optional
+from typing import Callable, Optional
 
 import pandas as pd
 import numpy as np
@@ -48,7 +48,7 @@ from forecasting.loader import load_markets
 from arb.fees import fee_per_contract
 from arb.filters import is_matchable_kalshi_ticker
 from arb.pricing import Quote, kalshi_quote, to_float
-from arb.relations import Relation, best_arb, parse_relation
+from arb.relations import Arb, Relation, best_arb, parse_relation
 from forecasting.llm import LLMDailyLimit, LLMUnavailable, OpenAICompatibleBackend
 from forecasting.relationships import _discover_pairs_in_group, _discover_pairs_in_batch  # noqa: F401
 from stream_markets import poll_kalshi, poll_polymarket, _ts
@@ -528,8 +528,14 @@ class ArbitrageWatcher:
         kalshi_client: KalshiClient,
         spread_threshold: float,
         sync_interval: int = 60,
+        on_alert: Optional[Callable[[dict, Arb, dict], None]] = None,
+        pair_filter: Optional[Callable[[dict], bool]] = None,
     ) -> None:
+        """on_alert(pair, arb, prices) runs in a worker thread after each alert
+        (e.g. paper trading); pair_filter limits which watched pairs are loaded."""
         self._sf = sf
+        self._on_alert = on_alert
+        self._pair_filter = pair_filter
         self._spread_threshold = spread_threshold
         self._sync_interval = sync_interval
         self._log = logging.getLogger("arb-watcher")
@@ -616,6 +622,16 @@ class ArbitrageWatcher:
             _upsert_pair(self._sf, row_a, row_b, profit, conf,
                          pair["category"], pair["rationale"])
             _print_opportunity(row_a, row_b, profit, conf, arb.describe("{}.A", "{}.B"))
+            if self._on_alert is not None:
+                prices = {"yes_a": yes_a, "no_a": no_a, "yes_b": yes_b, "no_b": no_b}
+                threading.Thread(target=self._run_alert_hook, args=(pair, arb, prices),
+                                 daemon=True, name="alert-hook").start()
+
+    def _run_alert_hook(self, pair: dict, arb: Arb, prices: dict) -> None:
+        try:
+            self._on_alert(pair, arb, prices)
+        except Exception as exc:
+            self._log.warning("alert hook failed for %s/%s: %s", pair["id_a"], pair["id_b"], exc)
 
     def _should_alert(self, key, profit: float) -> bool:
         return self._gate(self._last_alert, key, profit, ALERT_INTERVAL_S, improve_only=True)
@@ -681,6 +697,8 @@ class ArbitrageWatcher:
                 }
                 for r in rows
             ]
+        if self._pair_filter is not None:
+            db_pairs = [p for p in db_pairs if self._pair_filter(p)]
 
         new_kalshi: list[str] = []
         new_poly_tokens: list[str] = []

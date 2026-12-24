@@ -18,3 +18,5 @@ arbs_table.html
 docker-compose.override.yml
 .coverage
 logs/
+data/live.db*
+data/paper.db*
